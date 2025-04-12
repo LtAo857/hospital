@@ -11,16 +11,11 @@ server:
 
 spring:
   datasource:
-    driver-class-name: org.apache.phoenix.queryserver.client.Driver
-    url: jdbc:phoenix:thin:url=http://62.234.37.187:8765;serialization=PROTOBUF
-    type: com.alibaba.druid.pool.DruidDataSource
     druid:
-      test-on-borrow: true
-      test-while-idle: true
-      max-active: 8
-      min-idle: 4
-      validation-query: SELECT 1
-
+      driver-class-name: com.mysql.cj.jdbc.Driver
+      url: jdbc:mysql://localhost:3306/hospital_mysql?serverTimezone=Asia/Shanghai&useUnicode=true&characterEncoding=utf-8&zeroDateTimeBehavior=convertToNull&useSSL=false&allowPublicKeyRetrieval=true
+      username: root
+      password: ${MYSQL_PASSWORD}
   servlet:
     multipart:
       enabled: true
