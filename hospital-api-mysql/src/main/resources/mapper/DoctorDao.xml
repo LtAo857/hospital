@@ -13,6 +13,7 @@
         d.degree AS degree,
         d.job AS job,
         md.name AS deptName,
+        md.id AS deptId,
         ds.name AS subName,
         d.recommended AS recommended,
         d.status AS status
