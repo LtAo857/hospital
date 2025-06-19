@@ -67,8 +67,8 @@ sa-token:
 
 
 wechat:
-  app-id: wx3e302392b738718d
-  app-secret: REDACTED
+  app-id: wxxx
+  app-secret: xxx
 #  pay:
 #    v3:
 #      patient-wx-api:
@@ -80,19 +80,19 @@ wechat:
 
 tencent:
   cloud:
-    appId: 1308222269
-    secretId: REDACTED
-    secretKey: REDACTED
+    appId: xxx
+    secretId: xxx
+    secretKey: xxx
     face:
       groupName: hospital
       region: ap-beijing
   trtc:
-    appId: 1600018532
-    secretKey: REDACTED
-    expire: 86400
+    appId: xxx
+    secretKey: xx
+    expire: xxx
 
 minio:
-  endpoint: http://62.234.37.187:9000
-  access-key: root
-  secret-key: REDACTED
+  endpoint: xxx
+  access-key: xxx
+  secret-key: xx
 
