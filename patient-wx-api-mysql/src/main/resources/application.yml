@@ -24,7 +24,7 @@ spring:
 
   redis:
     database: 0
-    host: 62.234.37.187
+    host: 1
     port: 6379
     password: REDACTED
     jedis:
@@ -63,8 +63,8 @@ sa-token:
 
 
 wechat:
-  app-id: wx3e302392b738718d
-  app-secret: REDACTED
+  app-id: 1
+  app-secret: 41
 #  pay:
 #    v3:
 #      patient-wx-api:
@@ -76,19 +76,19 @@ wechat:
 
 tencent:
   cloud:
-    appId: 1308222269
-    secretId: REDACTED
-    secretKey: REDACTED
+    appId: 1
+    secretId: 1
+    secretKey: 1
     face:
-      groupName: hospital
+      groupName: 1
       region: ap-beijing
   trtc:
-    appId: 1600018532
-    secretKey: REDACTED
+    appId: 1
+    secretKey: 1
     expire: 86400
 
 minio:
-  endpoint: http://62.234.37.187:9000
+  endpoint: http://1:9000
   access-key: root
-  secret-key: REDACTED
+  secret-key: 1
 
