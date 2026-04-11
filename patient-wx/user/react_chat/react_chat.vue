@@ -170,7 +170,7 @@ export default {
 			if (card.action === 'create_registration') {
 				uni.showModal({
 					title: '确认挂号',
-					content: '传统 Agent 已准备好提交挂号，是否继续？',
+					content: card.description || '传统 Agent 已准备好提交挂号，是否继续？',
 					success: resp => {
 						if (!resp.confirm) return;
 						this.chat({

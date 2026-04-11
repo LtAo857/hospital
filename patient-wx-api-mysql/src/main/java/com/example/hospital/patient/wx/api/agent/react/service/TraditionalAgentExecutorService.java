@@ -13,7 +13,9 @@ import com.example.hospital.patient.wx.api.agent.react.dto.TraditionalAgentToolR
 import com.example.hospital.patient.wx.api.agent.react.memory.TraditionalAgentMemoryService;
 import com.example.hospital.patient.wx.api.agent.support.AgentPlanStep;
 import com.example.hospital.patient.wx.api.agent.react.tool.TraditionalAgentToolRegistry;
+import com.example.hospital.patient.wx.api.agent.tool.DoctorAgentTools;
 import com.example.hospital.patient.wx.api.agent.support.AgentAction;
+import com.example.hospital.patient.wx.api.common.PageUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
@@ -49,6 +51,9 @@ public class TraditionalAgentExecutorService {
 
     @Resource
     private TraditionalAgentToolRegistry toolRegistry;
+
+    @Resource
+    private DoctorAgentTools doctorAgentTools;
 
     public AgentChatResponse chat(AgentChatRequest request, Integer userId) {
         AgentChatRequest safeRequest = request == null ? new AgentChatRequest() : request;
@@ -160,6 +165,14 @@ public class TraditionalAgentExecutorService {
                     memory.put("lastObservation", lastToolResult.getObservation());
                 }
                 trace.add(buildTraceStep(step, decision, lastToolResult));
+                boolean autoSelectedSlot = applySlotPreferenceSelection(memory, lastToolResult);
+                if (autoSelectedSlot) {
+                    if (step == properties.getMaxSteps()) {
+                        prepareWriteConfirmation(response, memory, "create_registration", mergeToolInput(null, safeRequest.getPayload(), memory));
+                        break;
+                    }
+                    continue;
+                }
 
                 if (lastToolResult.isTerminal()) {
                     response.setReply(lastToolResult.getTerminalReply());
@@ -280,7 +293,10 @@ public class TraditionalAgentExecutorService {
         memory.put("pendingToolInput", new HashMap<>(toolInput));
         response.setRequiresConfirmation(true);
         response.setState("awaiting_confirmation");
-        response.setReply("传统 Agent 已经准备好提交挂号，请确认是否继续。");
+        String confirmationSummary = buildRegistrationConfirmationSummary(memory, toolInput);
+        response.setReply(StringUtils.hasText(confirmationSummary)
+                ? "传统 Agent 已经准备好提交挂号：" + confirmationSummary + "。请确认是否继续。"
+                : "传统 Agent 已经准备好提交挂号，请确认是否继续。");
         AgentConfirmation confirmation = new AgentConfirmation();
         confirmation.setAction(AgentAction.CREATE_REGISTRATION);
         confirmation.setLabel("确认挂号");
@@ -288,7 +304,15 @@ public class TraditionalAgentExecutorService {
         payload.put("confirmed", true);
         confirmation.setPayload(payload);
         response.setConfirmation(confirmation);
-        response.getCards().add(actionCard("确认挂号", "确认后将执行写操作提交挂号", AgentAction.CREATE_REGISTRATION, payload, "确认"));
+        response.getCards().add(actionCard(
+                "确认挂号",
+                StringUtils.hasText(confirmationSummary)
+                        ? "确认后将提交挂号：" + confirmationSummary
+                        : "确认后将执行写操作提交挂号",
+                AgentAction.CREATE_REGISTRATION,
+                payload,
+                "确认"
+        ));
     }
 
     private Map<String, Object> buildTraceStep(int step,
@@ -675,13 +699,27 @@ public class TraditionalAgentExecutorService {
             memory.put("deptSubName", deptSubName);
         }
         String doctorName = parseDoctorHint(message);
-        if (StringUtils.hasText(doctorName) && memory.get("doctorId") == null) {
+        if (!StringUtils.hasText(doctorName)) {
+            doctorName = matchNameFromLastObservation(message, memory, "doctors");
+        }
+        if (!StringUtils.hasText(doctorName)) {
+            doctorName = matchDoctorNameFromCatalog(message);
+        }
+        if (StringUtils.hasText(doctorName)) {
+            if (!doctorName.equals(stringValue(memory.get("doctorName"), null))) {
+                clearDoctorSelection(memory);
+            }
             memory.put("doctorName", doctorName);
+        }
+        String slotPreference = parseSlotPreference(message);
+        if (StringUtils.hasText(slotPreference)) {
+            memory.put("slotPreference", slotPreference);
         }
         Map<String, Object> selectedSlot = parseSlotSelection(message, memory);
         if (!selectedSlot.isEmpty()) {
             copyIfPresent(selectedSlot, memory, "slot", "slotLabel", "workPlanId", "scheduleId", "amount");
             memory.put("slotSelectionPendingConfirmation", true);
+            memory.remove("slotPreference");
         }
     }
 
@@ -724,6 +762,143 @@ public class TraditionalAgentExecutorService {
     private String parseDoctorHint(String message) {
         Matcher matcher = DOCTOR_PATTERN.matcher(message == null ? "" : message);
         return matcher.find() ? matcher.group(1) : null;
+    }
+
+    private String parseSlotPreference(String message) {
+        if (!StringUtils.hasText(message)) {
+            return null;
+        }
+        if (message.contains("最早")) {
+            return "earliest";
+        }
+        if (message.contains("最晚") || message.contains("最后")) {
+            return "latest";
+        }
+        return null;
+    }
+
+    private String matchNameFromLastObservation(String message, Map<String, Object> memory, String listKey) {
+        Map<String, Object> lastObservation;
+        List<Map<String, Object>> items;
+        String normalizedMessage;
+        if (!StringUtils.hasText(message) || memory == null) {
+            return null;
+        }
+        lastObservation = mapValue(memory.get("lastObservation"));
+        items = listValue(lastObservation.get(listKey));
+        if (items.isEmpty()) {
+            return null;
+        }
+        normalizedMessage = message.trim();
+        for (Map<String, Object> item : items) {
+            String name = stringValue(item.get("name"), null);
+            if (!StringUtils.hasText(name)) {
+                continue;
+            }
+            if (normalizedMessage.contains(name) || name.contains(normalizedMessage)) {
+                return name;
+            }
+        }
+        return null;
+    }
+
+    private String matchDoctorNameFromCatalog(String message) {
+        PageUtils pageUtils;
+        List list;
+        if (!StringUtils.hasText(message)) {
+            return null;
+        }
+        try {
+            pageUtils = doctorAgentTools.searchDoctors(1, 200);
+            if (pageUtils == null || pageUtils.getList() == null) {
+                return null;
+            }
+            list = pageUtils.getList();
+            for (Object item : list) {
+                if (!(item instanceof Map)) {
+                    continue;
+                }
+                String name = stringValue(((Map<?, ?>) item).get("name"), null);
+                if (!StringUtils.hasText(name)) {
+                    continue;
+                }
+                if (message.contains(name)) {
+                    return name;
+                }
+            }
+        } catch (Exception e) {
+            log.debug("Failed to match doctor name from catalog", e);
+        }
+        return null;
+    }
+
+    private void clearDoctorSelection(Map<String, Object> memory) {
+        if (memory == null) {
+            return;
+        }
+        memory.remove("doctorId");
+        memory.remove("workPlanId");
+        memory.remove("scheduleId");
+        memory.remove("slot");
+        memory.remove("slotLabel");
+        memory.remove("amount");
+        memory.remove("slotSelectionPendingConfirmation");
+    }
+
+    private boolean applySlotPreferenceSelection(Map<String, Object> memory, TraditionalAgentToolResult lastToolResult) {
+        Map<String, Object> observationMap;
+        List<Map<String, Object>> slots;
+        String slotPreference;
+        Map<String, Object> matchedSlot;
+        if (memory == null || lastToolResult == null || !(lastToolResult.getObservation() instanceof Map)) {
+            return false;
+        }
+        slotPreference = stringValue(memory.get("slotPreference"), null);
+        if (!StringUtils.hasText(slotPreference)) {
+            return false;
+        }
+        observationMap = mapValue(lastToolResult.getObservation());
+        slots = listValue(observationMap.get("slots"));
+        if (slots.isEmpty()) {
+            return false;
+        }
+        matchedSlot = "latest".equals(slotPreference) ? findLatestAvailableSlot(slots) : findEarliestAvailableSlot(slots);
+        if (matchedSlot == null) {
+            return false;
+        }
+        copyIfPresent(matchedSlot, memory, "slot", "slotLabel", "workPlanId", "scheduleId", "amount");
+        memory.put("slotSelectionPendingConfirmation", true);
+        return true;
+    }
+
+    private Map<String, Object> findEarliestAvailableSlot(List<Map<String, Object>> slots) {
+        for (Map<String, Object> slot : slots) {
+            if (hasRemaining(slot)) {
+                return slot;
+            }
+        }
+        return null;
+    }
+
+    private Map<String, Object> findLatestAvailableSlot(List<Map<String, Object>> slots) {
+        for (int i = slots.size() - 1; i >= 0; i--) {
+            Map<String, Object> slot = slots.get(i);
+            if (hasRemaining(slot)) {
+                return slot;
+            }
+        }
+        return null;
+    }
+
+    private boolean hasRemaining(Map<String, Object> slot) {
+        Integer maximum;
+        Integer num;
+        if (slot == null) {
+            return false;
+        }
+        maximum = intValue(slot.get("maximum"));
+        num = intValue(slot.get("num"));
+        return maximum != null && num != null && maximum > num;
     }
 
     private Map<String, Object> parseSlotSelection(String message, Map<String, Object> memory) {
@@ -789,6 +964,74 @@ public class TraditionalAgentExecutorService {
             hour += 12;
         }
         return String.format("%02d:%02d", hour, minute);
+    }
+
+    private String buildRegistrationConfirmationSummary(Map<String, Object> memory, Map<String, Object> toolInput) {
+        List<String> parts = new ArrayList<>();
+        String date = chooseString(value(toolInput, "date"), value(memory, "date"));
+        String department = chooseString(
+                value(toolInput, "deptSubName"),
+                value(memory, "deptSubName"),
+                value(toolInput, "deptName"),
+                value(memory, "deptName")
+        );
+        String doctorName = chooseString(value(toolInput, "doctorName"), value(memory, "doctorName"));
+        String slotLabel = chooseString(value(toolInput, "slotLabel"), value(memory, "slotLabel"));
+        if (!StringUtils.hasText(slotLabel)) {
+            Integer slot = chooseInt(value(toolInput, "slot"), value(memory, "slot"));
+            slotLabel = slotIndexToLabel(slot);
+        }
+        if (StringUtils.hasText(date)) {
+            parts.add(date);
+        }
+        if (StringUtils.hasText(department)) {
+            parts.add(department);
+        }
+        if (StringUtils.hasText(doctorName)) {
+            parts.add(doctorName);
+        }
+        if (StringUtils.hasText(slotLabel)) {
+            parts.add(slotLabel);
+        }
+        return parts.isEmpty() ? null : String.join(" ", parts);
+    }
+
+    private Object value(Map<String, Object> source, String key) {
+        return source == null ? null : source.get(key);
+    }
+
+    private String chooseString(Object... values) {
+        if (values == null) {
+            return null;
+        }
+        for (Object value : values) {
+            String text = stringValue(value, null);
+            if (StringUtils.hasText(text)) {
+                return text;
+            }
+        }
+        return null;
+    }
+
+    private Integer chooseInt(Object... values) {
+        if (values == null) {
+            return null;
+        }
+        for (Object value : values) {
+            Integer integer = intValue(value);
+            if (integer != null) {
+                return integer;
+            }
+        }
+        return null;
+    }
+
+    private String slotIndexToLabel(Integer slot) {
+        String[] labels = {
+                "", "08:00", "08:30", "09:00", "09:30", "10:00", "10:30", "11:00", "11:30",
+                "13:00", "13:30", "14:00", "14:30", "15:00", "15:30", "16:00"
+        };
+        return slot != null && slot > 0 && slot < labels.length ? labels[slot] : null;
     }
 
     private void copyIfPresent(Map<String, Object> source, Map<String, Object> target, String... keys) {
