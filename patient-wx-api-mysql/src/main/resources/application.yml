@@ -40,7 +40,7 @@ spring:
 
 mybatis:
   mapper-locations: classpath*:mapper/*.xml
-  type-aliases-package: com.example.hospital.api.db.pojo
+  type-aliases-package: com.example.hospital.patient.wx.api.db.pojo
   configuration:
     log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
     map-underscore-to-camel-case: true
@@ -63,13 +63,14 @@ sa-token:
 
 
 wechat:
-  app-id: wx3e30239x
+  app-id: wx3e302392b738718d
   app-secret: REDACTED
+
 
 tencent:
   cloud:
     appId: 1308222269
-    secretId: AKID3zx
+    secretId: REDACTED
     secretKey: REDACTED
     face:
       groupName: hospital
