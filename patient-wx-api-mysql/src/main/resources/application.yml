@@ -63,14 +63,15 @@ sa-token:
 
 
 wechat:
-  app-id: wx3e3023x
-  app-secret: 4abax
+  app-id: wx3e302392b738718d
+  app-secret: REDACTED
+
 
 tencent:
   cloud:
     appId: 1308222269
     secretId: REDACTED
-    secretKey: zutx
+    secretKey: REDACTED
     face:
       groupName: hospital
       region: ap-beijing
