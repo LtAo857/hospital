@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from typing import Any, Dict, List, Optional
 
 
@@ -11,9 +12,26 @@ class Neo4jManager:
         self.password = password
         self.enabled = enabled
         self._driver = None
+        self._available = True
+        self._failure_cooldown_sec = 30
+        self._last_failure_ts = 0.0
+
+    def _is_available(self) -> bool:
+        if not self.enabled:
+            return False
+        if not self._available:
+            if time.monotonic() - self._last_failure_ts > self._failure_cooldown_sec:
+                self._available = True
+            else:
+                return False
+        return True
+
+    def _mark_unavailable(self) -> None:
+        self._available = False
+        self._last_failure_ts = time.monotonic()
 
     def get_driver(self):
-        if not self.enabled:
+        if not self._is_available():
             return None
         if self._driver is None:
             try:
@@ -21,8 +39,11 @@ class Neo4jManager:
                 self._driver = GraphDatabase.driver(
                     self.uri,
                     auth=(self.user, self.password),
+                    connection_acquisition_timeout=1,
+                    connection_timeout=1,
                 )
             except Exception:
+                self._mark_unavailable()
                 return None
         return self._driver
 
@@ -34,7 +55,8 @@ class Neo4jManager:
             with driver.session() as session:
                 if population_name:
                     cypher = (
-                        "MATCH (s:Symptom {name: $symptom})-[r:BELONGS_TO]->(d:Department) "
+                        "MATCH (s:Symptom)-[r:BELONGS_TO]->(d:Department) "
+                        "WHERE s.name = $symptom OR $symptom IN s.aliases "
                         "OPTIONAL MATCH (s)-[p:AFFECTS]->(pop:Population {name: $population}) "
                         "RETURN d.name AS department, r.weight AS baseScore, "
                         "CASE WHEN p IS NOT NULL AND p.preferredDepartment = d.name "
@@ -46,7 +68,8 @@ class Neo4jManager:
                     result = session.run(cypher, symptom=symptom_name, population=population_name)
                 else:
                     cypher = (
-                        "MATCH (s:Symptom {name: $symptom})-[r:BELONGS_TO]->(d:Department) "
+                        "MATCH (s:Symptom)-[r:BELONGS_TO]->(d:Department) "
+                        "WHERE s.name = $symptom OR $symptom IN s.aliases "
                         "RETURN d.name AS department, r.weight AS baseScore, "
                         "0.0 AS popBoost, r.weight AS totalScore "
                         "ORDER BY totalScore DESC LIMIT 5"
@@ -62,6 +85,7 @@ class Neo4jManager:
                     })
                 return departments
         except Exception:
+            self._mark_unavailable()
             return []
 
     def query_disease_by_symptom(self, symptom_name: str, limit: int = 3) -> List[Dict[str, Any]]:
@@ -72,7 +96,8 @@ class Neo4jManager:
         try:
             with driver.session() as session:
                 cypher = (
-                    "MATCH (s:Symptom {name: $symptom})-[:HAS_DISEASE]->(d:Disease) "
+                    "MATCH (s:Symptom)-[:HAS_DISEASE]->(d:Disease) "
+                    "WHERE s.name = $symptom OR $symptom IN s.aliases "
                     "RETURN d.name AS name, d.desc AS description, d.cause AS cause "
                     "LIMIT $limit"
                 )
@@ -86,6 +111,7 @@ class Neo4jManager:
                     })
                 return diseases
         except Exception:
+            self._mark_unavailable()
             return []
 
     def query_disease_full(self, disease_name: str) -> Optional[Dict[str, Any]]:
@@ -117,4 +143,5 @@ class Neo4jManager:
                     "check": record["check"] or "",
                 }
         except Exception:
+            self._mark_unavailable()
             return None

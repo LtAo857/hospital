@@ -18,7 +18,6 @@ import com.example.hospital.patient.wx.api.agent.multi.trace.AgentTraceEntry;
 import com.example.hospital.patient.wx.api.agent.multi.worker.AgentWorker;
 import com.example.hospital.patient.wx.api.agent.multi.nlu.ModelIntentParser;
 import com.example.hospital.patient.wx.api.agent.multi.nlu.ModelIntentResult;
-import com.example.hospital.patient.wx.api.agent.multi.rag.MultiAgentRagService;
 import com.example.hospital.patient.wx.api.agent.multi.support.MultiAgentRegistrationPayloadValidator;
 import com.example.hospital.patient.wx.api.agent.support.AgentAction;
 import com.example.hospital.patient.wx.api.agent.support.AgentPlanStep;
@@ -44,7 +43,6 @@ public class MultiAgentCoordinatorService {
 
     private final MultiAgentProperties properties;
     private final MultiAgentMemoryService memoryService;
-    private final MultiAgentRagService ragService;
     private final MultiAgentRegistrationPayloadValidator payloadValidator;
     private final MultiAgentDepartmentCatalogService departmentCatalogService;
     @Autowired(required = false)
@@ -57,12 +55,10 @@ public class MultiAgentCoordinatorService {
 
     public MultiAgentCoordinatorService(MultiAgentProperties properties,
                                         MultiAgentMemoryService memoryService,
-                                        MultiAgentRagService ragService,
                                         MultiAgentDepartmentCatalogService departmentCatalogService,
                                         List<AgentWorker> workers) {
         this.properties = properties;
         this.memoryService = memoryService;
-        this.ragService = ragService;
         this.payloadValidator = new MultiAgentRegistrationPayloadValidator();
         this.departmentCatalogService = departmentCatalogService;
         if (workers != null) {
@@ -162,6 +158,7 @@ public class MultiAgentCoordinatorService {
             }
 
             if (needReset) {
+                nluPatch.put("_queryReset", true);
                 nluPatch.put("stage", MultiAgentStage.INTENT_PARSE.name());
                 nluPatch.put("pendingOrder", null);
                 nluPatch.put("confirmed", null);
@@ -181,6 +178,14 @@ public class MultiAgentCoordinatorService {
         }
         if (StringUtils.hasText(stringValue(nluPatch.get("deptName")))) {
             payload.put("deptName", nluPatch.get("deptName"));
+        }
+        // When the query reset due to param change, also purge stale pipeline fields from
+        // payload that composePayload may have merged from the old pendingOrder.
+        if (booleanValue(nluPatch.get("_queryReset"))) {
+            payload.remove("deptId");
+            payload.remove("deptSubId");
+            payload.remove("deptSubName");
+            payload.remove("doctorId");
         }
 
         // Non-registration intents are handled directly without entering the worker pipeline
@@ -298,10 +303,10 @@ public class MultiAgentCoordinatorService {
         if (requiresLogin) {
             appendNavigateCard(response, "去登录", "打开个人中心登录后继续挂号", "/pages/mine/mine", "登录");
         }
+        appendSelectionCards(response, memory);
         appendRequestedViewCards(response, memory);
         appendFallbackCards(response, memory);
         appendSuggestedCards(response, memory);
-        appendRagSourceCard(response, memory);
         if (telemetryService != null) {
             telemetryService.recordChat(sessionId, response.getMemory());
         }
@@ -327,14 +332,6 @@ public class MultiAgentCoordinatorService {
             memory.remove("pendingOrder");
         }
         return message;
-    }
-
-    private void appendRagSourceCard(AgentChatResponse response, Map<String, Object> memory) {
-        String ragSources = stringValue(memory.get("ragSources"));
-        if (!StringUtils.hasText(ragSources)) {
-            return;
-        }
-        appendActionCard(response, "知识来源", "本次解释参考了：" + ragSources, AgentUiAction.EXPLAIN_RECOMMENDATION, null, "RAG");
     }
 
     private void appendRequestedViewCards(AgentChatResponse response, Map<String, Object> memory) {
@@ -372,20 +369,13 @@ public class MultiAgentCoordinatorService {
             appendNavigateCard(response, "查看我的挂号", "进入“我的挂号”查看已有预约记录", "/pages/registration_list/registration_list", "结果");
             return;
         }
-        if (AgentUiAction.EXPLAIN_RECOMMENDATION.equals(requestedView)) {
-            appendNavigateCard(response, "普通挂号", "如果不想继续当前推荐，也可以改走普通挂号流程", "/registration/notice/notice", "兜底");
-        }
     }
 
     private void appendSuggestedCards(AgentChatResponse response, Map<String, Object> memory) {
         if (booleanValue(memory.get("awaitingConfirmation"))) {
-            appendActionCard(response, "为什么推荐这个号源", "解释当前推荐路径和继续确认的原因", AgentUiAction.EXPLAIN_RECOMMENDATION, null, "解释");
             appendNavigateCard(response, "普通挂号", "若不想继续当前推荐，可切换到普通挂号流程", "/registration/notice/notice", "兜底");
             appendNavigateCard(response, "查看我的挂号", "若你已经提交过，也可以直接查看已有挂号记录", "/pages/registration_list/registration_list", "结果");
             return;
-        }
-        if (memory.get("pendingOrder") instanceof Map) {
-            appendActionCard(response, "为什么推荐当前结果", "查看当前诊室、日期和号源的推荐原因", AgentUiAction.EXPLAIN_RECOMMENDATION, null, "解释");
         }
     }
 
@@ -415,7 +405,7 @@ public class MultiAgentCoordinatorService {
         if (symptomsObj instanceof List) {
             symptoms = (List<String>) symptomsObj;
         }
-        if (symptomFresh && symptoms != null && !symptoms.isEmpty() && ragService != null) {
+        if (symptomFresh && symptoms != null && !symptoms.isEmpty()) {
             String deptName = firstText(memory.get("deptName"), memory.get("recommendedDeptName"));
             boolean hasConsultDemand = booleanValue(memory.get("hasConsultDemand"));
             StringBuilder symptomAnalysis = new StringBuilder();
@@ -457,16 +447,6 @@ public class MultiAgentCoordinatorService {
                                 symText.append(" ").append(cause);
                             }
                         }
-                    }
-                }
-                if (symText.length() == 0 && ragService != null) {
-                    // Fallback to RAG only when Neo4j has no disease data for this symptom
-                    String ragQuestion = hasConsultDemand
-                            ? sym + "是什么原因引起的，常见注意事项和就医建议是什么？"
-                            : sym + "是什么原因引起的，常见注意事项是什么？";
-                    MultiAgentRagService.RagAnswer symAnswer = ragService.answer(ragQuestion, memory);
-                    if (symAnswer != null && StringUtils.hasText(symAnswer.getAnswer())) {
-                        symText.append(symAnswer.getAnswer().trim());
                     }
                 }
                 if (symText.length() > 0) {
@@ -540,37 +520,7 @@ public class MultiAgentCoordinatorService {
             }
         }
 
-        // ── Existing: explain recommendation ──
-        if (!AgentUiAction.EXPLAIN_RECOMMENDATION.equals(requestedView) || ragService == null) {
-            return reply;
-        }
-        String question = firstText(memory.get("ragQuestion"), reply, "为什么推荐当前结果");
-        MultiAgentRagService.RagAnswer ragAnswer = ragService.answer(question, memory);
-        if (ragAnswer == null || !StringUtils.hasText(ragAnswer.getAnswer())) {
-            return reply;
-        }
-        if (ragAnswer.getSnippets() != null && !ragAnswer.getSnippets().isEmpty()) {
-            StringBuilder sourceBuilder = new StringBuilder();
-            for (int i = 0; i < ragAnswer.getSnippets().size(); i++) {
-                if (i > 0) {
-                    sourceBuilder.append("、");
-                }
-                sourceBuilder.append(ragAnswer.getSnippets().get(i).getTitle());
-            }
-            memory.put("ragSources", sourceBuilder.toString());
-        } else {
-            memory.remove("ragSources");
-        }
-        memory.put("ragAnswerGenerated", ragAnswer.isLlmGenerated());
-        memory.put("ragMode", ragAnswer.getMode());
-        memory.put("ragHitCount", ragAnswer.getHitCount());
-        memory.put("ragScoreMax", ragAnswer.getMaxScore());
-        memory.put("ragFallbackReason", ragAnswer.getFallbackReason());
-        memory.put("ragLatencyMs", ragAnswer.getLatencyMs());
-        memory.put("ragPromptTokens", ragAnswer.getPromptTokens());
-        memory.put("ragCompletionTokens", ragAnswer.getCompletionTokens());
-        memory.put("ragCacheHit", ragAnswer.isCacheHit());
-        return ragAnswer.getAnswer();
+        return reply;
     }
 
     // ── Medical QA: Neo4j → LLM synthesis ──
@@ -585,24 +535,12 @@ public class MultiAgentCoordinatorService {
             return "抱歉，我目前的知识库中暂时没有查到该疾病的相关信息。你可以尝试询问具体的疾病名称，例如：感冒吃什么药？";
         }
 
-        // Answer already formatted by Python NLU from Neo4j data — no second LLM needed.
+        // Answer already formatted by Python NLU from Neo4j data — no LLM needed.
         String pythonAnswer = stringValue(memory.get("medicalQaAnswer"));
         if (StringUtils.hasText(pythonAnswer)) {
             return pythonAnswer;
         }
 
-        if (ragService == null) {
-            return formatDiseaseInfoText(diseaseInfo, question);
-        }
-
-        try {
-            String synthesized = ragService.synthesizeFromGraph(diseaseInfo, question);
-            if (StringUtils.hasText(synthesized)) {
-                return synthesized;
-            }
-        } catch (Exception e) {
-            // LLM synthesis failed — use structured fallback
-        }
         return formatDiseaseInfoText(diseaseInfo, question);
     }
 
@@ -635,6 +573,63 @@ public class MultiAgentCoordinatorService {
             sb.append("忌食：").append(notEat).append("\n");
         }
         return sb.toString();
+    }
+
+    @SuppressWarnings("unchecked")
+    private void appendSelectionCards(AgentChatResponse response, Map<String, Object> memory) {
+        Object subDeptOptions = memory.get("subDeptOptions");
+        if (subDeptOptions instanceof List && !((List<?>) subDeptOptions).isEmpty()) {
+            for (Object item : (List<?>) subDeptOptions) {
+                if (!(item instanceof Map)) continue;
+                Map<String, Object> opt = (Map<String, Object>) item;
+                AgentResponseCard card = new AgentResponseCard();
+                card.setType("action");
+                card.setTitle(stringValue(opt.get("name")));
+                card.setDescription("科室：" + stringValue(opt.get("deptName")));
+                card.setBadge("诊室");
+                card.setAction(AgentUiAction.SELECT_SUB_DEPT);
+                Map<String, Object> payload = new HashMap<>();
+                payload.put("deptSubId", opt.get("id"));
+                payload.put("deptSubName", stringValue(opt.get("name")));
+                card.setPayload(payload);
+                response.getCards().add(card);
+            }
+            return;
+        }
+
+        Object doctorOptions = memory.get("doctorOptions");
+        if (doctorOptions instanceof List && !((List<?>) doctorOptions).isEmpty()) {
+            Map<Integer, String> slotNames = new LinkedHashMap<>();
+            slotNames.put(1, "上午");
+            slotNames.put(2, "下午");
+            for (Object item : (List<?>) doctorOptions) {
+                if (!(item instanceof Map)) continue;
+                Map<String, Object> opt = (Map<String, Object>) item;
+                String doctorName = stringValue(opt.get("doctorName"));
+                String sex = stringValue(opt.get("sex"));
+                String job = stringValue(opt.get("job"));
+                String amount = stringValue(opt.get("amount"));
+                Integer slot = opt.get("slot") instanceof Number ? ((Number) opt.get("slot")).intValue() : null;
+
+                StringBuilder desc = new StringBuilder();
+                if (StringUtils.hasText(sex)) desc.append(sex).append(" ");
+                if (StringUtils.hasText(job)) desc.append(job).append(" ");
+                if (slot != null) desc.append(slotNames.getOrDefault(slot, "时段" + slot)).append("有号");
+                if (StringUtils.hasText(amount)) desc.append(" ¥").append(amount);
+
+                AgentResponseCard card = new AgentResponseCard();
+                card.setType("action");
+                card.setTitle(StringUtils.hasText(doctorName) ? doctorName : "--");
+                card.setDescription(desc.toString().trim());
+                card.setBadge("医生");
+                card.setAction(AgentUiAction.SELECT_DOCTOR);
+                Map<String, Object> payload = new HashMap<>();
+                payload.put("doctorId", opt.get("doctorId"));
+                payload.put("doctorName", doctorName);
+                card.setPayload(payload);
+                response.getCards().add(card);
+            }
+        }
     }
 
     private void appendFallbackCards(AgentChatResponse response, Map<String, Object> memory) {
@@ -863,16 +858,6 @@ public class MultiAgentCoordinatorService {
         result.put("badFields", memory.get("badFields"));
         result.put("replayDecision", memory.get("replayDecision"));
         result.put("requestedView", memory.get("requestedView"));
-        result.put("ragSources", memory.get("ragSources"));
-        result.put("ragAnswerGenerated", memory.get("ragAnswerGenerated"));
-        result.put("ragMode", memory.get("ragMode"));
-        result.put("ragHitCount", memory.get("ragHitCount"));
-        result.put("ragScoreMax", memory.get("ragScoreMax"));
-        result.put("ragFallbackReason", memory.get("ragFallbackReason"));
-        result.put("ragLatencyMs", memory.get("ragLatencyMs"));
-        result.put("ragPromptTokens", memory.get("ragPromptTokens"));
-        result.put("ragCompletionTokens", memory.get("ragCompletionTokens"));
-        result.put("ragCacheHit", memory.get("ragCacheHit"));
         result.put("chatLatencyMs", memory.get("chatLatencyMs"));
         result.put("nluIntent", memory.get("nluIntent"));
         result.put("nluSource", memory.get("nluSource"));
@@ -881,6 +866,8 @@ public class MultiAgentCoordinatorService {
         result.put("nluLatencyMs", memory.get("nluLatencyMs"));
         result.put("finalState", memory.get("finalState"));
         result.put("traceSize", memory.get("traceSize"));
+        result.put("subDeptOptions", memory.get("subDeptOptions"));
+        result.put("doctorOptions", memory.get("doctorOptions"));
         return result;
     }
 
@@ -1105,12 +1092,6 @@ public class MultiAgentCoordinatorService {
         if (!StringUtils.hasText(action)) {
             return null;
         }
-        if (AgentUiAction.EXPLAIN_RECOMMENDATION.equals(action)) {
-            memory.put("requestedView", AgentUiAction.EXPLAIN_RECOMMENDATION);
-            memory.put("ragQuestion", firstText(request.getMessage(), "为什么推荐当前结果"));
-            memory.put("awaitingConfirmation", false);
-            return "我先结合当前挂号上下文和知识库为你解释一下。";
-        }
         if (AgentUiAction.VIEW_REGISTRATIONS.equals(action)) {
             memory.put("requestedView", AgentUiAction.VIEW_REGISTRATIONS);
             return "可以直接查看我的挂号记录。若你想继续挂号，也可以告诉我科室和日期。";
@@ -1151,6 +1132,13 @@ public class MultiAgentCoordinatorService {
             return null; // proceed to worker pipeline (will go to POLICY_CHECK)
         }
 
+        // Sub-department / doctor selection cards — proceed to worker pipeline.
+        // The Worker picks up deptSubId/doctorId from payload and continues from there.
+        if (AgentUiAction.SELECT_SUB_DEPT.equals(request.getAction())
+                || AgentUiAction.SELECT_DOCTOR.equals(request.getAction())) {
+            return null;
+        }
+
         // Card-driven actions that don't need NLU
         String cardDrivenReply = handleCardAction(request, payload, memory);
         if (cardDrivenReply != null) {
@@ -1188,14 +1176,6 @@ public class MultiAgentCoordinatorService {
         if ("query_user_card".equals(intent)) {
             memory.put("requestedView", AgentUiAction.VIEW_USER_CARD);
             return "可以先查看就诊卡状态；如果还没建卡，我也会给你补建卡入口。";
-        }
-        if ("explain_recommendation".equals(intent)) {
-            memory.put("requestedView", AgentUiAction.EXPLAIN_RECOMMENDATION);
-            memory.put("ragQuestion", firstText(request.getMessage(), "为什么推荐当前结果"));
-            // Don't show the confirm button while the user is asking "why" —
-            // keep pendingOrder for RAG context but clear the awaiting flag.
-            memory.put("awaitingConfirmation", false);
-            return "我先结合当前挂号上下文和知识库为你解释一下。";
         }
         if ("unsupported".equals(intent) || "unknown".equals(intent)) {
             // If NLU already extracted a deptName, proceed to pipeline despite intent label
@@ -1304,6 +1284,10 @@ public class MultiAgentCoordinatorService {
                 return "当前仅支持挂号相关操作";
             case "missing_slots_input":
                 return "缺少诊室或日期信息";
+            case "sub_dept_options":
+                return "已列出诊室选项";
+            case "doctor_options":
+                return "已列出医生选项";
             case "no_slot_available":
                 return "当前没有可用号源";
             case "slot_selected":

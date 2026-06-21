@@ -101,19 +101,19 @@ agent:
     enabled: true
     session-ttl-minutes: 30
     max-hops: 8
-    rag-embedding-enabled: true
-    rag-embedding-provider: local
-    rag-embedding-model: local-hash
-    rag-embedding-dimensions: 64
-    rag-keyword-top-k: 3
-    rag-vector-top-k: 3
-    rag-vector-score-threshold: 0.08
-    rag-query-cache-minutes: 15
-    rag-max-context-chars: 600
-    rag-http-retry-count: 1
     guard-request-limit-per-minute: 12
     guard-min-interval-millis: 1000
     model-parser-enabled: true
     model-parser-endpoint: http://127.0.0.1:8001/infer
-    model-parser-timeout-millis: 5000
+    model-parser-timeout-millis: 10000
     model-parser-min-confidence: 0.75
+    circuit-breaker-failure-threshold: 2
+    circuit-breaker-cooldown-millis: 30000
+  react:
+    enabled: true
+    session-ttl-minutes: 30
+    llm-enabled: true
+    confirm-required-for-write: true
+    max-steps: 6
+    temperature: 0.2
+    timeout-millis: 15000

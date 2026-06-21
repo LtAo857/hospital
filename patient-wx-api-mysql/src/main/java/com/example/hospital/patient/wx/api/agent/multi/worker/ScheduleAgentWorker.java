@@ -75,6 +75,9 @@ public class ScheduleAgentWorker implements AgentWorker {
                                 ? state.getDeptName() + "下暂无可选诊室，请换一个科室试试。"
                                 : "暂无可选诊室，请先指定科室。");
             }
+            if (outcome == TerminalOutcome.ASK_USER_SUB_DEPT_OPTIONS) {
+                return buildSubDeptOptionsResult(state, observation);
+            }
             if (outcome == TerminalOutcome.TOOL_FAILURE) {
                 return buildToolFailureResult(state, observation);
             }
@@ -107,6 +110,9 @@ public class ScheduleAgentWorker implements AgentWorker {
         if (outcome == TerminalOutcome.NO_SLOT) {
             return buildNoSlotResult(state, observation);
         }
+        if (outcome == TerminalOutcome.ASK_USER_DOCTOR_OPTIONS) {
+            return buildDoctorOptionsResult(state, observation);
+        }
         if (outcome == TerminalOutcome.TOOL_FAILURE) {
             return buildToolFailureResult(state, observation);
         }
@@ -133,11 +139,16 @@ public class ScheduleAgentWorker implements AgentWorker {
         if (raw.startsWith("下周")) weekPrefix = "下周";
         else if (raw.startsWith("本周")) weekPrefix = "本周";
         if (weekPrefix != null) {
-            String dayName = raw.substring(2);
+            // "下周一" → substring(1) = "周一" (not substring(2) = "一")
+            String dayName = raw.substring(1);
             DayOfWeek target = dayOfWeek(dayName);
             if (target == null) return null;
-            LocalDate base = "下周".equals(weekPrefix) ? today.plusWeeks(1) : today;
-            return base.with(TemporalAdjusters.nextOrSame(target)).format(DATE_FMT);
+            // Anchor on the Monday of this week, then add week offset + day offset.
+            // This avoids the ambiguity of nextOrSame() when today is Sunday.
+            LocalDate thisMonday = today.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
+            LocalDate weekStart = "下周".equals(weekPrefix) ? thisMonday.plusWeeks(1) : thisMonday;
+            int dayOffset = target.getValue() - DayOfWeek.MONDAY.getValue();
+            return weekStart.plusDays(dayOffset).format(DATE_FMT);
         }
         // "周一"/"周二"/...
         DayOfWeek target = dayOfWeek(raw);
@@ -225,7 +236,20 @@ public class ScheduleAgentWorker implements AgentWorker {
             }
             HashMap selectedSub = matchSubDepartment(state.getDeptSubId(), state.getDeptSubName(), subDepartments);
             if (selectedSub == null) {
-                selectedSub = subDepartments.get(0);
+                if (subDepartments.size() == 1) {
+                    selectedSub = subDepartments.get(0);
+                } else {
+                    List<Map<String, Object>> options = new ArrayList<>();
+                    for (HashMap sub : subDepartments) {
+                        Map<String, Object> opt = new HashMap<>();
+                        opt.put("id", sub.get("id"));
+                        opt.put("name", stringValue(sub.get("name")));
+                        opt.put("deptName", stringValue(sub.get("deptName")));
+                        options.add(opt);
+                    }
+                    state.setSubDeptOptions(options);
+                    return TerminalOutcome.ASK_USER_SUB_DEPT_OPTIONS;
+                }
             }
             state.setDeptSubId(intValue(selectedSub.get("id")));
             state.setDeptSubName(stringValue(selectedSub.get("name")));
@@ -286,14 +310,32 @@ public class ScheduleAgentWorker implements AgentWorker {
             return TerminalOutcome.NO_SLOT;
         }
         state.setAllCandidates(allCandidates);
-        // Default pick: first (best-match) candidate
-        Candidate best = allCandidates.get(0);
-        state.setCandidate(best);
-        state.setDoctorId(best.getDoctorId());
-        state.setDoctorName(best.getDoctorName());
         observation.put("allCandidates", buildCandidatesObservations(allCandidates));
-        observation.put("selectedOrder", buildOrderPayload(state));
-        return TerminalOutcome.SUCCESS;
+
+        // User specified a doctor → proceed with that specific candidate
+        if (state.getDoctorId() != null || StringUtils.hasText(state.getDoctorName())) {
+            Candidate best = allCandidates.get(0);
+            state.setCandidate(best);
+            state.setDoctorId(best.getDoctorId());
+            state.setDoctorName(best.getDoctorName());
+            observation.put("selectedOrder", buildOrderPayload(state));
+            return TerminalOutcome.SUCCESS;
+        }
+
+        // Single candidate → auto-pick
+        if (allCandidates.size() == 1) {
+            Candidate best = allCandidates.get(0);
+            state.setCandidate(best);
+            state.setDoctorId(best.getDoctorId());
+            state.setDoctorName(best.getDoctorName());
+            observation.put("selectedOrder", buildOrderPayload(state));
+            return TerminalOutcome.SUCCESS;
+        }
+
+        // Multiple candidates → let user choose
+        List<Map<String, Object>> doctorOptions = buildDoctorOptionsList(allCandidates, state.getDate());
+        state.setDoctorOptions(doctorOptions);
+        return TerminalOutcome.ASK_USER_DOCTOR_OPTIONS;
     }
 
     private List<Candidate> selectAllCandidates(ArrayList<HashMap> doctors, Integer doctorId, String doctorName, String date, QueryState state) {
@@ -470,6 +512,86 @@ public class ScheduleAgentWorker implements AgentWorker {
         return result;
     }
 
+    private List<Map<String, Object>> buildDoctorOptionsList(List<Candidate> candidates, String date) {
+        List<Map<String, Object>> options = new ArrayList<>();
+        for (Candidate c : candidates) {
+            Map<String, Object> opt = new HashMap<>(c.toOrderPayload());
+            opt.put("job", c.getJob());
+            opt.put("sex", c.getSex());
+            opt.put("date", date);
+            options.add(opt);
+        }
+        return options;
+    }
+
+    private AgentResult buildSubDeptOptionsResult(QueryState state, Map<String, Object> observation) {
+        AgentResult result = buildResult("schedule-agent", HandoffAction.ASK_USER, MultiAgentStage.SLOT_QUERY);
+        StringBuilder reply = new StringBuilder();
+        reply.append(state.getDeptName()).append("下有多个诊室，请选择：\n");
+        for (Map<String, Object> opt : state.getSubDeptOptions()) {
+            reply.append("· ").append(opt.get("name")).append("\n");
+        }
+        result.setReply(reply.toString());
+        result.setSummary("sub_dept_options");
+        result.setObservation(observation);
+        Map<String, Object> patch = buildQueryPatch(state, false);
+        patch.put("subDeptOptions", state.getSubDeptOptions());
+        patch.put("doctorOptions", null);
+        result.setMemoryPatch(patch);
+        return result;
+    }
+
+    private AgentResult buildDoctorOptionsResult(QueryState state, Map<String, Object> observation) {
+        AgentResult result = buildResult("schedule-agent", HandoffAction.ASK_USER, MultiAgentStage.SLOT_QUERY);
+        Map<Integer, String> slotNames = new LinkedHashMap<>();
+        slotNames.put(1, "上午");
+        slotNames.put(2, "下午");
+
+        String deptName = StringUtils.hasText(state.getDeptName()) ? state.getDeptName() : "该科室";
+        String dateText = StringUtils.hasText(state.getDate()) ? state.getDate() : "该日";
+        String targetGender = StringUtils.hasText(state.getDoctorGender()) ? state.getDoctorGender()
+                : ("女".equals(state.getPatientGender()) ? "女" : null);
+
+        StringBuilder reply = new StringBuilder();
+        reply.append("已为您找到 ").append(dateText).append(" ").append(deptName).append(" 的可挂号医生");
+        if (StringUtils.hasText(targetGender)) {
+            reply.append("（女医生优先）");
+        }
+        reply.append("，请选择：\n");
+
+        boolean hasFemale = false;
+        for (Map<String, Object> opt : state.getDoctorOptions()) {
+            String sex = stringValue(opt.get("sex"));
+            String job = stringValue(opt.get("job"));
+            String doctorName = stringValue(opt.get("doctorName"));
+            String amount = stringValue(opt.get("amount"));
+            Integer slot = opt.get("slot") instanceof Number ? ((Number) opt.get("slot")).intValue() : null;
+
+            if ("女".equals(sex)) hasFemale = true;
+            String sexLabel = "女".equals(sex) ? "女" : ("男".equals(sex) ? "男" : "--");
+            String slotText = slotNames.getOrDefault(slot, "时段" + slot);
+
+            reply.append("· ").append(StringUtils.hasText(doctorName) ? doctorName : "--");
+            reply.append("(").append(sexLabel).append(")");
+            if (StringUtils.hasText(job)) reply.append(" ").append(job);
+            reply.append(" ").append(slotText).append("有号");
+            if (StringUtils.hasText(amount)) reply.append(" ¥").append(amount);
+            reply.append("\n");
+        }
+        if (StringUtils.hasText(targetGender) && !hasFemale) {
+            reply.append(deptName).append("当前无女医生出诊，以上为全部可挂号医生。\n");
+        }
+
+        result.setReply(reply.toString());
+        result.setSummary("doctor_options");
+        result.setObservation(observation);
+        Map<String, Object> patch = buildQueryPatch(state, false);
+        patch.put("doctorOptions", state.getDoctorOptions());
+        patch.put("subDeptOptions", null);
+        result.setMemoryPatch(patch);
+        return result;
+    }
+
     private AgentResult buildSuccessResult(QueryState state, Map<String, Object> observation) {
         AgentResult result = buildResult("schedule-agent", HandoffAction.HANDOFF, MultiAgentStage.POLICY_CHECK);
         result.setToolName("searchScheduleSlots");
@@ -481,49 +603,41 @@ public class ScheduleAgentWorker implements AgentWorker {
         toolInput.put("date", state.getDate());
         result.setToolInput(toolInput);
 
-        // Build doctor list reply
-        List<Candidate> candidates = state.getAllCandidates();
-        String deptName = StringUtils.hasText(state.getDeptName()) ? state.getDeptName() : "该科室";
-        String dateText = StringUtils.hasText(state.getDate()) ? state.getDate() : "该日";
-        String targetGender = StringUtils.hasText(state.getDoctorGender()) ? state.getDoctorGender()
-                : ("女".equals(state.getPatientGender()) ? "女" : null);
-        boolean hasFemale = false;
-        StringBuilder listBuilder = new StringBuilder();
-        listBuilder.append("已为您找到 ").append(dateText).append(" ").append(deptName).append(" 的可挂号医生");
-        if (StringUtils.hasText(targetGender)) {
-            listBuilder.append("（女医生优先）");
-        }
-        listBuilder.append("：\n");
+        // Build confirmation reply for the selected doctor
+        Candidate selected = state.getCandidate();
         Map<Integer, String> slotNames = new LinkedHashMap<>();
         slotNames.put(1, "上午");
         slotNames.put(2, "下午");
-        for (int i = 0; i < candidates.size(); i++) {
-            Candidate c = candidates.get(i);
-            String sexLabel = "女".equals(c.getSex()) ? "女" : ("男".equals(c.getSex()) ? "男" : "--");
-            if ("女".equals(c.getSex())) hasFemale = true;
-            String jobText = StringUtils.hasText(c.getJob()) ? c.getJob() : "";
-            String slotText = slotNames.getOrDefault(c.getSlot(), "时段" + c.getSlot());
-            listBuilder.append("· ").append(StringUtils.hasText(c.getDoctorName()) ? c.getDoctorName() : "--");
-            listBuilder.append("(").append(sexLabel).append(")");
-            if (StringUtils.hasText(jobText)) listBuilder.append(" ").append(jobText);
-            listBuilder.append(" ").append(slotText).append("有号");
-            if (StringUtils.hasText(c.getAmount())) listBuilder.append(" ¥").append(c.getAmount());
-            listBuilder.append("\n");
-        }
-        // Note if no female doctors when preference is female
-        if (StringUtils.hasText(targetGender) && !hasFemale) {
-            listBuilder.append(deptName).append("当前无女医生出诊，以上为全部可挂号医生。\n");
-        }
-        Candidate best = candidates.get(0);
-        if (StringUtils.hasText(targetGender) && targetGender.equals(best.getSex())) {
-            listBuilder.append("\n已按").append(targetGender).append("医生偏好优先展示，默认选中").append(best.getDoctorName()).append("。如需换其他医生请告诉我。");
-        } else if (StringUtils.hasText(targetGender) && hasFemale) {
-            listBuilder.append("\n已优先展示").append(targetGender).append("医生，默认选中").append(best.getDoctorName()).append("。如需换其他医生请告诉我。");
-        } else {
-            listBuilder.append("\n已默认选中").append(best.getDoctorName()).append("。如需换其他医生请告诉我。");
-        }
+        String deptName = StringUtils.hasText(state.getDeptName()) ? state.getDeptName() : "该科室";
+        String deptSubName = StringUtils.hasText(state.getDeptSubName()) ? state.getDeptSubName() : "";
+        String dateText = StringUtils.hasText(state.getDate()) ? state.getDate() : "该日";
+        String sexLabel = "女".equals(selected.getSex()) ? "女" : ("男".equals(selected.getSex()) ? "男" : "");
+        String jobText = StringUtils.hasText(selected.getJob()) ? selected.getJob() : "";
+        String slotText = slotNames.getOrDefault(selected.getSlot(), "时段" + selected.getSlot());
 
-        result.setReply(listBuilder.toString());
+        StringBuilder reply = new StringBuilder();
+        reply.append(dateText).append(" ").append(deptName);
+        if (StringUtils.hasText(deptSubName)) reply.append("·").append(deptSubName);
+
+        // Let user know when options are auto-picked because there's only one
+        int subCount = state.getSubDepartments() != null ? state.getSubDepartments().size() : 0;
+        List<Candidate> allCandidates = state.getAllCandidates();
+        int doctorCount = allCandidates != null ? allCandidates.size() : 0;
+        if (subCount == 1 && doctorCount == 1) {
+            reply.append("（该科室仅一个诊室、一位医生出诊，已自动选择）");
+        } else if (subCount == 1) {
+            reply.append("（该科室仅一个诊室，已自动选择）");
+        }
+        reply.append("：\n");
+
+        reply.append("医生：").append(selected.getDoctorName());
+        if (StringUtils.hasText(sexLabel)) reply.append("(").append(sexLabel).append(")");
+        if (StringUtils.hasText(jobText)) reply.append(" ").append(jobText);
+        reply.append("\n时段：").append(slotText);
+        if (StringUtils.hasText(selected.getAmount())) reply.append("\n费用：¥").append(selected.getAmount());
+        reply.append("\n\n请确认是否提交挂号。如需更换，请告诉我其他偏好。");
+
+        result.setReply(reply.toString());
         result.setSummary("slot_selected");
         return result;
     }
@@ -541,6 +655,8 @@ public class ScheduleAgentWorker implements AgentWorker {
         if (selected) {
             patch.put("pendingOrder", buildOrderPayload(state));
             patch.put("awaitingConfirmation", true);
+            patch.put("subDeptOptions", null);
+            patch.put("doctorOptions", null);
             return patch;
         }
         patch.put("pendingOrder", null);
@@ -677,7 +793,9 @@ public class ScheduleAgentWorker implements AgentWorker {
         SUCCESS,
         NO_SLOT,
         ASK_USER,
-        TOOL_FAILURE
+        TOOL_FAILURE,
+        ASK_USER_SUB_DEPT_OPTIONS,
+        ASK_USER_DOCTOR_OPTIONS
     }
 
     private interface ReadToolCall<T> {
@@ -700,6 +818,8 @@ public class ScheduleAgentWorker implements AgentWorker {
         private Candidate candidate;
         private List<Candidate> allCandidates;
         private String patientGender;
+        private List<Map<String, Object>> subDeptOptions;
+        private List<Map<String, Object>> doctorOptions;
         private boolean hasToolFailure;
         private String lastFailedTool;
 
@@ -821,6 +941,22 @@ public class ScheduleAgentWorker implements AgentWorker {
 
         public void setPatientGender(String patientGender) {
             this.patientGender = patientGender;
+        }
+
+        public List<Map<String, Object>> getSubDeptOptions() {
+            return subDeptOptions;
+        }
+
+        public void setSubDeptOptions(List<Map<String, Object>> subDeptOptions) {
+            this.subDeptOptions = subDeptOptions;
+        }
+
+        public List<Map<String, Object>> getDoctorOptions() {
+            return doctorOptions;
+        }
+
+        public void setDoctorOptions(List<Map<String, Object>> doctorOptions) {
+            this.doctorOptions = doctorOptions;
         }
 
         public boolean hasToolFailure() {

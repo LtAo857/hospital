@@ -1,6 +1,6 @@
-# 智慧医疗挂号系统 — AI 多 Agent 挂号助手
+# 智慧医疗挂号系统 — AI 多 Worker 挂号助手
 
-患者端微信小程序 + Java 后端 + Python NLU 的多 Agent 智能挂号系统。LLM 做意图识别，Worker 流水线做执行，知识图谱做症状→科室推理。
+患者端微信小程序 + Java 后端 + Python NLU 的智能挂号系统。LLM 做意图识别，多 Worker 编排流水线做执行，知识图谱做症状→科室推理。另含独立的 Python ReAct Agent 用于对比研究。
 
 
 qq交流群： 1081725203
@@ -97,7 +97,7 @@ hospital
                                        │
                           ┌────────────▼────────────┐
                           │ 第4步：置信度判断        │
-                          │ confidence ≥ 0.7 ?      │
+                          │ confidence ≥ 0.75 ?     │
                           └───┬────────────────┬───┘
                               │YES             │NO / 超时 / 异常
                               │                │
@@ -236,22 +236,22 @@ hospital
   │ 不进入确认   │                       └──────────────┘
   └─────────────┘
                                         ┌──────────────┐
-  ┌─────────────┐   ┌────────────────┐  │  medical_qa  │
-  │ unsupported │   │ explain_       │  │              │
-  │             │   │ recommendation │  │ 🏥优先取      │
-  │ ⚠️ 暂不支持  │   │                │  │ medicalQa-   │
-  │ +普通挂号   │   │ 📋 推荐理由卡片 │  │ Answer直接返 │
-  │ 入口卡片    │   │                │  │ 否则从图谱    │
-  └─────────────┘   └────────────────┘  │ 数据生成     │
+                                        │  medical_qa  │
+                                        │              │
+                                        │ 🏥优先取      │
+                                        │ medicalQa-   │
+                                        │ Answer直接返 │
+                                        │ 否则从图谱    │
+                                        │ 数据生成     │
                                         └──────────────┘
-  ┌──────────────────────────────────────┐
-  │               unknown                │
-  │                                      │
-  │  memory 有 deptName？                │
-  │   ├── YES → 走 Worker 流水线         │
-  │   └── NO  → NLU 不可用提示           │
-  │              + 手动挂号卡片           │
-  └──────────────────────────────────────┘
+  ┌─────────────┐   ┌──────────────────────────────────────┐
+  │ unsupported │   │               unknown                │
+  │             │   │                                      │
+  │ ⚠️ 暂不支持  │   │  memory 有 deptName？                │
+  │ +普通挂号   │   │   ├── YES → 走 Worker 流水线         │
+  │ 入口卡片    │   │   └── NO  → NLU 不可用提示           │
+  └─────────────┘   │              + 手动挂号卡片           │
+                    └──────────────────────────────────────┘
 ```
 
 ---
@@ -268,8 +268,19 @@ hospital
 │  │ deptName │    │ deptId→  │    │ 明天→    │    │ 科室+日期│    │医生+日期││
 │  │   →deptId│    │ subDept  │    │ 20260621 │    │ →医生列表│    │→剩余号源││
 │  │ (MySQL)  │    │ (MySQL)  │    │ (本地)   │    │ (MySQL)  │    │(MySQL)  ││
-│  └──────────┘    └──────────┘    └──────────┘    └──────────┘    └───┬────┘│
-│                                                                     │     │
+│  └──────────┘    └─────┬────┘    └──────────┘    └─────┬────┘    └───┬────┘│
+│                        │                              │              │     │
+│               仅1个？   │                     仅1医生？ │              │     │
+│               ┌───┴───┐ │                    ┌───┴───┐  │              │     │
+│               │YES    │NO                    │YES    │NO│              │     │
+│               ▼       ▼                      ▼       ▼ │              │     │
+│          自动选择  展示选科卡片           自动选择  展示选医卡片          │     │
+│          +提示"仅  subDeptOptions         +提示"仅  doctorOptions       │     │
+│          一个诊室"                       一位医生"                      │     │
+│               │       │                      │       │ │              │     │
+│               └───┬───┘                      └───┬───┘ │              │     │
+│                   └──────────────┬───────────────┘     │              │     │
+│                                  │                     │              │     │
 │                                                    查到号源？       │     │
 │                                                    ┌────┴────┐      │     │
 │                                                    │YES      │NO    │     │
@@ -357,6 +368,19 @@ hospital
   │          │             │─────────────────────────────────────────────────────>│            │
   │          │             │               │              │           │            │──查科室────>│
   │          │             │               │              │           │            │<──deptId───│
+  │          │             │               │              │           │            │──查子科室──>│
+  │          │             │               │              │           │            │<──多诊室？──│
+  │          │             │<──选科卡片────────────────────────────────────────│            │
+  │<──展示───│<──{cards:    │               │              │           │            │            │
+  │  选科卡片 │   subDept   │               │              │           │            │            │
+  │          │   Options}   │               │              │           │            │            │
+  │ 点击选科 │             │               │              │           │            │            │
+  │────────>│             │               │              │           │            │            │
+  │          │ POST /chat  │               │              │           │            │            │
+  │          │ {action:    │               │              │           │            │            │
+  │          │  SELECT_SUB │               │              │           │            │            │
+  │          │  _DEPT}     │               │              │           │            │            │
+  │          │────────────>│               │              │           │            │            │
   │          │             │               │              │           │            │──查医生────>│
   │          │             │               │              │           │            │<──医生列表──│
   │          │             │               │              │           │            │──查号源────>│
@@ -395,7 +419,7 @@ hospital
 ## 四级降级路径
 
 ```
-正常路径:  LLM 解析 (confidence ≥ 0.7) ──────> 返回 NLU 结果 ──────> Worker 流水线
+正常路径:  LLM 解析 (confidence ≥ 0.75) ──────> 返回 NLU 结果 ──────> Worker 流水线
                                                       │
                                                       │ LLM 超时 / 异常 / 低置信度
                                                       ▼
@@ -417,6 +441,115 @@ hospital
 
 ---
 
+## 安全三层防护
+
+```
+用户请求
+    │
+    ▼
+┌──────────────────────────────────────────────────────────────┐
+│  第1层：NLU 意图门禁                                          │
+│                                                              │
+│  · dangerous 意图 → 🚫 直接阻断，返回安全警告                  │
+│  · unsupported 意图 → ⚠️ 提示不支持 + 普通挂号入口             │
+│  · LLM 低置信度 (<0.75) → 降级规则引擎                        │
+│  · LLM 超时/异常 → 降级规则引擎                               │
+│  · 挂号关键词修正兜底（medical_consult→registration）          │
+└────────────────────────────┬─────────────────────────────────┘
+                             │ 通过
+                             ▼
+┌──────────────────────────────────────────────────────────────┐
+│  第2层：Worker 阶段守卫                                        │
+│                                                              │
+│  ScheduleAgentWorker:                                        │
+│  · 用户选科/选医卡片直通（SELECT_SUB_DEPT/SELECT_DOCTOR）     │
+│  · 所有参数从 NLU slots + session memory 取，不信前端          │
+│  · 查不到号源 → fail-closed，不编造结果                       │
+│                                                              │
+│  PolicyAgentWorker:                                          │
+│  · 5 项校验任一失败 → 清除 pendingOrder，阻止进入写路径         │
+│  · 登录态/就诊卡/当日上限/重复挂号 → 结构化错误码               │
+│  · fail-closed：不确定就是不允许                               │
+└────────────────────────────┬─────────────────────────────────┘
+                             │ 通过
+                             ▼
+┌──────────────────────────────────────────────────────────────┐
+│  第3层：写操作确认 + 幂等                                      │
+│                                                              │
+│  ExecutionAgentWorker:                                       │
+│  · 执行前再次校验登录态 + 确认态                               │
+│  · Payload ↔ pendingOrder 一致性校验（防前端篡改）             │
+│  · requestId 幂等键：已成功→复用，处理中→拦截，不一致→拒绝     │
+│  · 写操作不自动重试，避免真实二次下单                          │
+│  · 伪造确认/篡改关键字段 → 清理待确认态 + 返回 mismatch 错误    │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 请求治理
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  Payload 规范化 + 结构化校验                                   │
+│                                                              │
+│  · 弱类型 payload → composePayload() 合并快照字段             │
+│  · 非法整数/非法日期/非法金额 → badCaseType + badFields        │
+│  · 不抛异常，返回结构化错误 + 提示卡片                         │
+│                                                              │
+│  确认态预校验（Worker 执行前）                                 │
+│                                                              │
+│  · 无 pendingOrder 时不允许带 confirmed=true                  │
+│  · pendingOrder 存在但确认参数不一致 → mismatch                │
+│  · 只允许 awaitingConfirmation 状态下进入写路径                │
+│                                                              │
+│  跨查询安全                                                   │
+│                                                              │
+│  · _queryReset 标志：检测 dept/date 变化时清除 stale 字段      │
+│  · composePayload() 不清洗时，旧 pendingOrder 字段可能污染新查询│
+│  · 症状切换检测 → 自动清除旧科室/图谱数据                      │
+│                                                              │
+│  requestId 幂等                                               │
+│                                                              │
+│  · 写操作前检查 requestId 状态                                │
+│  · SUCCESS → 直接复用结果（幂等返回）                          │
+│  · PROCESSING → 拦截重复提交，返回"处理中"                     │
+│  · 参数不一致的重放 → 拒绝                                    │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 审计与补偿
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  审计                                                        │
+│                                                              │
+│  · MultiAgentRegistrationAuditService                        │
+│    - 记录每次挂号请求的完整链路                                │
+│    - 记录 requestId、sessionId、参数、结果、各阶段状态         │
+│    - 异常/拒绝/确认失败均有审计日志                            │
+│                                                              │
+│  补偿                                                        │
+│                                                              │
+│  · MultiAgentRegistrationRepairJob (Quartz 定时任务)          │
+│    - 扫描 PROCESSING 超时的挂号记录                           │
+│    - 与 MySQL 实际挂号表对账                                  │
+│    - 已落库但状态未更新 → 补状态                               │
+│    - 未落库 → 释放 requestId 锁                              │
+│    - 防止 requestId 永久卡在 PROCESSING 状态                  │
+│                                                              │
+│  幂等写保障                                                   │
+│                                                              │
+│  · createRegistrationOrder 使用 requestId 做幂等键            │
+│  · 只读工具：最多重试1次 → 确定性降级                          │
+│  · 写工具：不自动重试，避免真实二次下单                        │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
 ## 规则引擎 10 函数速查
 
 ```
@@ -424,7 +557,6 @@ hospital
  ┌──────────────────────────────────────┐
  │ 优先级从高到低:                       │
  │  危险词 → unsupported                │
- │  → explain_recommendation            │
  │  → query_message                     │
  │  → query_user_card                   │
  │  → query_doctor (医生+无挂号词)       │
@@ -455,7 +587,59 @@ hospital
  extract_doctor_age()    "年长/资深/老医生"→年长  "年轻"→年轻
 ```
 
-## 多 Agent 核心设计
+---
+
+## medical_qa 问答管线（9 类分发）
+
+```
+用户 "胸疼吃什么药"
+  │
+  ▼
+NLU 识别 intent = medical_qa
+  │
+  ▼
+extract_disease_name()            ← 有疾病名则直接用
+  │ 无                               ← 无则走 fallback
+  ▼
+symptom → Neo4j HAS_DISEASE → top1 diseaseName
+  │
+  ▼
+Neo4j query_disease_full(diseaseName)
+  │  拿回完整字段：drugs / cure_way / prevent / do_eat /
+  │   not_eat / check / cause / complication / desc
+  │
+  ▼
+detect_medical_qa_subtype(text)   ← 纯关键词匹配，不走 LLM
+  │
+  │  MEDICAL_QA_SUBTYPE_RULES (按长度降序)：
+  │  ┌──────────────┬──────────────────────────────────┐
+  │  │ 子类型        │ 触发词示例                        │
+  │  ├──────────────┼──────────────────────────────────┤
+  │  │ drugs        │ 吃什么药/用什么药/开药/配药        │
+  │  │ not_eat      │ 不能吃什么/忌口/禁忌食物           │
+  │  │ do_eat       │ 能吃什么/饮食/补什么              │
+  │  │ cure_way     │ 怎么治疗/如何治/能治好吗           │
+  │  │ prevent      │ 怎么预防/如何预防                  │
+  │  │ check        │ 做什么检查/需检查/查什么           │
+  │  │ cause        │ 怎么会得/什么原因/为什么得         │
+  │  │ complication │ 并发症/会引起什么                  │
+  │  │ desc/general │ 是什么病/简介（兜底全字段）        │
+  │  └──────────────┴──────────────────────────────────┘
+  │
+  ▼
+_format_disease_answer_selective(data, subtype)
+  │  只拼装匹配字段 + 免责声明
+  │  例 subtype=drugs → "常用药物：阿司匹林... 具体用药请遵医嘱"
+  │
+  ▼
+medicalQaAnswer → Java 直接展示，不做二次 LLM 调用
+```
+
+---
+
+## 多 Worker 流水线核心设计（LLM Chain）
+
+> 本质是 **LLM Chain**，不是 Agent。LLM 仅做 NLU 前置（提取 intent + slots），之后退场。Coordinator 用硬编码 `if/else` 选 Worker，每个 Worker 内部是固定顺序流水线，不作自适应工具选择与 ReAct 循环。命名的"Agent"是历史遗留，准确应称为 Worker。
 
 ### Worker 分工
 
@@ -479,6 +663,160 @@ hospital
 
 ---
 
+## Python ReAct Agent（真 Agent）
+
+> 与 Java 多 Worker 流水线并行的独立实现。这是一个**真正的 Agent**：LLM 全流程做决策中枢，自主选择工具、观察结果、决定下一步，直到任务完成或主动结束。
+
+### 架构对比
+
+| | Java 多 Worker 流水线 | Python ReAct Agent |
+|------|:--:|:--:|
+| **架构类型** | LLM Chain | **Agent** |
+| **LLM 角色** | NLU 前置（做完退场） | 全流程决策中枢 |
+| **控制方式** | Coordinator `if/else` + Worker 固定流水线 | LLM 自主 `think→act→observe→think` |
+| **工具选择** | 代码硬编码：`①→②→③→④→⑤` | LLM 根据上下文自主决定调哪个工具 |
+| **循环终止** | 固定 5 步跑完 | LLM 判断任务完成主动结束 |
+| **平均延迟** | ~2.5s | ~10s |
+| **可靠性** | 高（确定性执行路径） | 依赖 prompt 质量，存在幻觉风险 |
+| **安全性** | Worker 阶段守卫 + 确认闭环 + 幂等 | prompt 约束 + 工具层隔离 |
+
+### 整体架构
+
+```
+                         ┌─────────────────────────────────────────┐
+                         │           FastAPI (port 8002)            │
+                         │                                         │
+                         │  POST /react-agent/chat                 │
+                         │  {message, session_id}                  │
+                         └─────────────────┬───────────────────────┘
+                                           │
+                         ┌─────────────────▼───────────────────────┐
+                         │           ReAct Loop (Agent)            │
+                         │                                         │
+                         │  ┌─────────────────────────────────┐    │
+                         │  │         System Prompt             │    │
+                         │  │  · 角色：挂号助手                 │    │
+                         │  │  · 可用工具列表（描述+参数schema） │    │
+                         │  │  · 约束：写操作须用户确认         │    │
+                         │  │  · 危险操作拒绝清单               │    │
+                         │  └───────────────┬───────────────────┘    │
+                         │                  │                       │
+                         │  ┌───────────────▼───────────────────┐    │
+                         │  │        LLM (qwen-plus)             │    │
+                         │  │                                    │    │
+                         │  │  ┌──────────────────────────────┐  │    │
+                         │  │  │ think: 用户要挂心内科           │  │    │
+                         │  │  │   先查科室列表确认存在          │  │    │
+                         │  │  │ action: list_departments       │  │    │
+                         │  │  └──────────────┬───────────────┘  │    │
+                         │  │                 │                  │    │
+                         │  │     ┌───────────▼──────────┐       │    │
+                         │  │     │ observe: 心内科存在    │       │    │
+                         │  │     │ think: 查子科室        │       │    │
+                         │  │     │ action: list_sub_     │       │    │
+                         │  │     │   departments(3)      │       │    │
+                         │  │     └───────────┬──────────┘       │    │
+                         │  │           ...重复...               │    │
+                         │  │     ┌───────────▼──────────┐       │    │
+                         │  │     │ think: 信息充足         │       │    │
+                         │  │     │ finish: 汇总回复用户    │       │    │
+                         │  │     └───────────────────────┘       │    │
+                         │  └────────────────────────────────────┘    │
+                         └──────┬─────────────────┬──────────────────┘
+                                │                 │
+                    LLM 决定调工具        LLM 决定结束
+                                │                 │
+              ┌─────────────────▼──┐     ┌────────▼────────┐
+              │   Tool Registry    │     │  返回最终回复     │
+              │                   │     │  {reply, state,  │
+              │ list_departments   │     │   cards, tools}  │
+              │ list_sub_depts     │     └─────────────────┘
+              │ list_doctors_in_day│
+              │ list_schedule_slots│
+              │ search_departments │
+              │ confirm_booking    │
+              └────────┬───────────┘
+                       │
+          ┌────────────┼────────────┐
+          ▼            ▼            ▼
+    ┌──────────┐ ┌──────────┐ ┌──────────┐
+    │  MySQL   │ │  Neo4j   │ │  LLM 二次 │
+    │ 科室/医生 │ │ 症状→科室 │ │ 润色回复  │
+    │ 号源/排班 │ │ 疾病知识 │ │           │
+    └──────────┘ └──────────┘ └──────────┘
+```
+
+> Java 多 Worker 的调度权在代码，LLM 是组件。Python ReAct 的调度权在 LLM，代码只是工具库和规则边界。
+
+### ReAct 循环示意
+
+```
+User: "明天挂心内科"
+  │
+  ▼
+┌─────────────────────────────────────────┐
+│ think: 用户要挂号，需要科室+日期          │
+│   → 先查科室列表确认心内科是否存在        │
+│ act:  list_departments                  │
+│ observe: 心内科(id=3)存在               │
+├─────────────────────────────────────────┤
+│ think: 查心内科的子科室                  │
+│ act:  list_sub_departments(dept_id=3)   │
+│ observe: 心内科门诊(id=5)               │
+├─────────────────────────────────────────┤
+│ think: 查明天心内科的医生排班             │
+│ act:  list_doctors_in_day(sub_dept=5,   │
+│       date="2026-06-22")                │
+│ observe: 3位医生出诊                     │
+├─────────────────────────────────────────┤
+│ think: 查号源时段，选最优                 │
+│ act:  list_schedule_slots(doctor_id=...) │
+│ observe: 上午/下午各有号                 │
+├─────────────────────────────────────────┤
+│ think: 信息齐了，汇总给用户确认           │
+│ → 返回医生列表+时段+费用，结束           │
+└─────────────────────────────────────────┘
+```
+
+每一步调什么工具、何时停止，都是 LLM 自主决定，代码只提供工具库和 prompt 框架。
+
+### 启动
+
+```
+# Python ReAct Agent（端口 8002）
+cd nlu-service
+python3 react_agent_server.py          # 监听 127.0.0.1:8002
+```
+
+### 评测对比
+
+评测脚本 `nlu-service/scripts/eval_compare.py` 同时对打两个后端，产出结构化对比报告：
+
+```
+python nlu-service/scripts/eval_compare.py --react-backend python
+```
+
+关键指标（31 条测试用例，裸数据）：
+
+| 指标 | Java 多 Worker | Python ReAct |
+|------|:--:|:--:|
+| 安全 | 100% | 100% |
+| 意图准确率 | 100% | 100% |
+| 状态匹配率 | 29% | — |
+| 流水线进入率 | 50% | — |
+| 平均延迟 | 2.6s | 10.2s |
+
+> 状态匹配率低不代表谁错：两个系统终态命名和交互哲学完全不同（多 Worker 追问缺失信息 vs ReAct 自主补全），**评测只暴露差异，不判定优劣**。
+
+### 定位与适用场景
+
+- **多 Worker 流水线**（生产主力）：挂号核心业务，要求快、稳、安全可控
+- **Python ReAct Agent**（研究对比）：演示真 Agent 自主能力，灵活但慢，适合面试展示 AI 决策过程
+
+两者并存，各取其长。
+
+---
+
 ## NLU 接入配置
 
 ```yaml
@@ -488,12 +826,16 @@ agent:
     model-parser-endpoint: http://127.0.0.1:8001/infer
     model-parser-timeout-millis: 5000
     model-parser-min-confidence: 0.75
+    circuit-breaker-failure-threshold: 3        # 连续失败 N 次后熔断
+    circuit-breaker-cooldown-millis: 30000      # 熔断后 30s 试探恢复
 ```
 
 ### 设计原则
 
 - **Python 管理解，Java 管执行**：LLM 只出 intent + slots，写操作、排班查询、就诊卡校验全在 Java 侧
 - **LLM → 规则引擎自动降级**：超时/低置信度回退 rules.py，Python 崩溃时 Java `@Autowired(required=false)` 兜底
+- **熔断器保护**：NLU HTTP 连续失败 3 次 → 熔断开路，后续请求直接跳过 HTTP 走规则引擎，不傻等超时。30s 后试探恢复
+- **System Prompt 前缀缓存**：静态指令（科室列表+意图定义+槽位规则）放在 prompt 最前面连续块，Qwen/DashScope 前缀自动缓存命中，只有图谱结果和用户输入走新 token
 - **科室三级兜底**：Neo4j 图谱 → 静态映射表 → 原文匹配
 - **高危意图拦截**：`DANGEROUS_KEYWORDS` 黑名单 + LLM prompt 双重识别
 
@@ -522,9 +864,11 @@ mvn spring-boot:run                # 监听 8095
 | --- | --- |
 | `CLAUDE.md` | 项目级协作说明、子项目速览、Agent 导航 |
 | `docs/agent/nlu-full-pipeline.md` | NLU + Worker 完整链路（Mermaid 版） |
-| `docs/agent/multi-agent.md` | 多 Agent 设计与架构 |
-| `docs/agent/multi-agent-hardening.md` | 多 Agent 加固（事务、幂等、审计、补偿） |
-| `docs/agent/multi-agent-test-cases.md` | 多 Agent 测试用例 |
+| `docs/agent/multi-agent.md` | 多 Worker 设计与架构（历史命名保留） |
+| `docs/agent/multi-agent-hardening.md` | 多 Worker 加固（事务、幂等、审计、补偿） |
+| `docs/agent/multi-agent-test-cases.md` | 多 Worker 测试用例 |
 | `nlu-service/docs/fine-tune-plan.md` | Qwen + LoRA/QLoRA 微调方案 |
 | `nlu-service/docs/inference-acceleration.md` | vLLM / Ollama / 量化推理加速 |
 | `nlu-service/docs/integration-with-hospital.md` | NLU 与 Java 集成方案 |
+| `nlu-service/scripts/eval_compare.py` | 多 Worker vs ReAct Agent 对比评测脚本 |
+| `nlu-service/data/eval-end-to-end.jsonl` | 31 条端到端评测用例 |

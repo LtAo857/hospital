@@ -10,8 +10,6 @@ import com.example.hospital.patient.wx.api.agent.multi.model.AgentResult;
 import com.example.hospital.patient.wx.api.agent.multi.model.HandoffAction;
 import com.example.hospital.patient.wx.api.agent.multi.model.MultiAgentErrorCode;
 import com.example.hospital.patient.wx.api.agent.multi.model.MultiAgentStage;
-import com.example.hospital.patient.wx.api.agent.multi.rag.MultiAgentKnowledgeBase;
-import com.example.hospital.patient.wx.api.agent.multi.rag.MultiAgentRagService;
 import com.example.hospital.patient.wx.api.agent.multi.nlu.ModelIntentParser;
 import com.example.hospital.patient.wx.api.agent.multi.nlu.ModelIntentResult;
 import com.example.hospital.patient.wx.api.agent.multi.worker.AgentWorker;
@@ -175,38 +173,6 @@ class MultiAgentCoordinatorServiceTest {
         Assertions.assertFalse(response.getCards().isEmpty());
         Assertions.assertEquals("查看我的挂号", response.getCards().get(0).getTitle());
         Assertions.assertTrue(response.getCards().stream().anyMatch(card -> "navigate".equals(card.getAction()) && "/pages/registration_list/registration_list".equals(card.getPayload().get("url"))));
-        Assertions.assertTrue(response.getCards().stream().anyMatch(card -> "explain_recommendation".equals(card.getAction())));
-    }
-
-    @Test
-    void shouldUseRagAnswerForExplanationRequest() throws Exception {
-        MultiAgentProperties properties = new MultiAgentProperties();
-        properties.setMaxHops(2);
-
-        MultiAgentMemoryService memoryService = Mockito.mock(MultiAgentMemoryService.class);
-        Mockito.when(memoryService.load("session-5")).thenReturn(new HashMap<String, Object>() {{
-            put("requestedView", "explain_recommendation");
-            put("ragQuestion", "为什么推荐这个");
-            put("pendingOrder", new HashMap<String, Object>() {{
-                put("doctorName", "张医生");
-            }});
-        }});
-
-        List<AgentWorker> workers = Arrays.asList(
-                fixedWorker(MultiAgentStage.SLOT_QUERY, HandoffAction.FINISH, MultiAgentStage.DONE, "我先结合当前挂号上下文和知识库为你解释一下。", null)
-        );
-
-        MultiAgentCoordinatorService service = buildCoordinator(properties, memoryService, workers, "explain_recommendation", null, null);
-        AgentChatRequest request = new AgentChatRequest();
-        request.setSessionId("session-5");
-        request.setMessage("为什么推荐这个");
-
-        AgentChatResponse response = service.chat(request, 1001);
-
-        Assertions.assertTrue(response.getReply().contains("真实候选号源") || response.getReply().contains("推荐逻辑") || response.getReply().contains("完整思考链"));
-        Assertions.assertNotNull(response.getMemory().get("ragSources"));
-        Assertions.assertTrue(String.valueOf(response.getMemory().get("ragSources")).contains("Multi-Agent 实现说明"));
-        Assertions.assertTrue(response.getCards().stream().anyMatch(card -> "知识来源".equals(card.getTitle())));
     }
 
     @Test
@@ -281,7 +247,7 @@ class MultiAgentCoordinatorServiceTest {
                                                            List<AgentWorker> workers,
                                                            String intent, String deptName, String date) throws Exception {
         MultiAgentCoordinatorService service = new MultiAgentCoordinatorService(properties, memoryService,
-                buildTestRagService(), null, workers);
+                null, workers);
         injectModelIntentParser(service, intent, deptName, date);
         return service;
     }
@@ -305,14 +271,6 @@ class MultiAgentCoordinatorServiceTest {
         Field field = MultiAgentCoordinatorService.class.getDeclaredField("modelIntentParser");
         field.setAccessible(true);
         field.set(service, parser);
-    }
-
-    private MultiAgentRagService buildTestRagService() {
-        AgentProperties agentProperties = new AgentProperties();
-        agentProperties.setLlmEnabled(false);
-        MultiAgentProperties properties = new MultiAgentProperties();
-        properties.setRagEmbeddingEnabled(false);
-        return new MultiAgentRagService(agentProperties, properties, new MultiAgentKnowledgeBase(properties, null));
     }
 
     private AgentWorker fixedWorker(final MultiAgentStage stage,

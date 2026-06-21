@@ -102,7 +102,14 @@ def detect_intent(
 def extract_department(text: str, departments: List[str]) -> Optional[str]:
     for dept in departments:
         if dept in text:
-            return dept
+            # canonicalize via DEPT_ALIASES (e.g. "牙科" → "口腔科")
+            alias_map = getattr(constants, 'DEPT_ALIASES', {})
+            return alias_map.get(dept, dept)
+    # also check alias keys directly against text
+    alias_map = getattr(constants, 'DEPT_ALIASES', {})
+    for alias, canonical in alias_map.items():
+        if alias in text:
+            return canonical
     return None
 
 
@@ -297,3 +304,58 @@ def extract_disease_name(text: str) -> Optional[str]:
         if disease in text:
             return disease
     return None
+
+
+# ── medical QA subtype detection ─────────────────────────────
+
+# Keyword → subtype mapping, ordered by keyword length descending to avoid
+# substring false matches (e.g. "治疗方法" matched before "治疗" in
+# non-subtype contexts). Same design principle as RAGQnASystem's intent_router.
+MEDICAL_QA_SUBTYPE_RULES: List[tuple] = sorted([
+    # ── drugs ──
+    ("吃什么药", "drugs"), ("用什么药", "drugs"), ("开什么药", "drugs"),
+    ("买什么药", "drugs"), ("有什么药", "drugs"), ("哪些药", "drugs"),
+    ("开药", "drugs"), ("配药", "drugs"), ("有药吗", "drugs"),
+    # ── not_eat ──
+    ("不能吃什么", "not_eat"), ("不可以吃什么", "not_eat"),
+    ("不能吃", "not_eat"), ("忌口", "not_eat"), ("忌食", "not_eat"),
+    ("禁忌食物", "not_eat"), ("禁忌", "not_eat"), ("不可以吃", "not_eat"),
+    # ── do_eat ──
+    ("能吃什么", "do_eat"), ("宜吃什么", "do_eat"), ("吃什么好", "do_eat"),
+    ("推荐吃什么", "do_eat"), ("可以吃什么", "do_eat"), ("吃什么食物", "do_eat"),
+    ("饮食", "do_eat"), ("补什么", "do_eat"),
+    # ── cure_way ──
+    ("怎么治疗", "cure_way"), ("如何治疗", "cure_way"),
+    ("治疗方法", "cure_way"), ("治疗方式", "cure_way"), ("怎么治", "cure_way"),
+    ("如何治", "cure_way"), ("能治好吗", "cure_way"), ("多久能好", "cure_way"),
+    # ── prevent ──
+    ("怎么预防", "prevent"), ("如何预防", "prevent"), ("预防措施", "prevent"),
+    ("怎样预防", "prevent"),
+    # ── check ──
+    ("做什么检查", "check"), ("需要检查什么", "check"), ("查什么", "check"),
+    ("需检查", "check"), ("检查哪些", "check"), ("要怎么检查", "check"),
+    # ── cause ──
+    ("怎么会得", "cause"), ("病因是什么", "cause"), ("什么原因", "cause"),
+    ("是什么引起的", "cause"), ("为什么得", "cause"),
+    # ── complication ──
+    ("并发症", "complication"), ("会引起什么", "complication"),
+    ("会引发什么", "complication"),
+    # ── desc / general ──
+    ("是什么病", "desc"), ("这病是什么", "desc"),
+    ("简介", "desc"), ("介绍", "desc"),
+], key=lambda x: len(x[0]), reverse=True)
+
+
+def detect_medical_qa_subtype(text: str) -> str:
+    """Return the most specific medical QA subtype for selective prompt assembly.
+
+    Returns one of: drugs, not_eat, do_eat, cure_way, prevent, check, cause,
+    complication, desc, or "general" when no keyword matches.
+    """
+    if not _has_text(text):
+        return "general"
+    normalized = _normalize(text)
+    for keyword, subtype in MEDICAL_QA_SUBTYPE_RULES:
+        if keyword in normalized:
+            return subtype
+    return "general"

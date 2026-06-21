@@ -24,12 +24,17 @@ public class HttpModelIntentParser implements ModelIntentParser {
 
     private final MultiAgentProperties properties;
     private final ObjectMapper objectMapper;
+    private final NluCircuitBreaker circuitBreaker;
 
     public HttpModelIntentParser(MultiAgentProperties properties, ObjectMapper objectMapper) {
         this.properties = properties;
         this.objectMapper = objectMapper;
-        log.info("HttpModelIntentParser created, enabled={}, endpoint={}",
-                properties.isModelParserEnabled(), properties.getModelParserEndpoint());
+        this.circuitBreaker = new NluCircuitBreaker(
+                properties.getCircuitBreakerFailureThreshold(),
+                properties.getCircuitBreakerCooldownMillis());
+        log.info("HttpModelIntentParser created, enabled={}, endpoint={}, cbThreshold={}, cbCooldownMs={}",
+                properties.isModelParserEnabled(), properties.getModelParserEndpoint(),
+                properties.getCircuitBreakerFailureThreshold(), properties.getCircuitBreakerCooldownMillis());
     }
 
     @Override
@@ -43,6 +48,13 @@ public class HttpModelIntentParser implements ModelIntentParser {
                     StringUtils.hasText(properties.getModelParserEndpoint()));
             return Optional.empty();
         }
+
+        // Circuit breaker: fail fast when OPEN, don't wait for HTTP timeout
+        if (!circuitBreaker.allowRequest()) {
+            log.warn("NLU circuit breaker OPEN, failing fast to fallback");
+            return Optional.empty();
+        }
+
         try {
             HttpURLConnection connection = (HttpURLConnection) new URL(properties.getModelParserEndpoint()).openConnection();
             connection.setRequestMethod("POST");
@@ -67,17 +79,17 @@ public class HttpModelIntentParser implements ModelIntentParser {
             int status = connection.getResponseCode();
             if (status < 200 || status >= 300) {
                 log.warn("NLU HTTP status={}", status);
+                circuitBreaker.recordFailure();
                 return Optional.empty();
             }
             ModelIntentResult result = objectMapper.readValue(readAll(connection.getInputStream()), ModelIntentResult.class);
             log.info("NLU result: intent={}, confidence={}, source={}",
                     result.getIntent(), result.getConfidence(), result.getSource());
-            // Accept all NLU results. Quality control is handled by the Python side
-            // (LLM → rule-engine fallback + slot/intent-based confidence scoring).
-            // The Coordinator makes final routing decisions with full session context.
+            circuitBreaker.recordSuccess();
             return Optional.of(result);
         } catch (Exception e) {
             log.warn("NLU HTTP call failed: {}", e.getMessage());
+            circuitBreaker.recordFailure();
             return Optional.empty();
         }
     }
@@ -93,4 +105,3 @@ public class HttpModelIntentParser implements ModelIntentParser {
         }
     }
 }
-

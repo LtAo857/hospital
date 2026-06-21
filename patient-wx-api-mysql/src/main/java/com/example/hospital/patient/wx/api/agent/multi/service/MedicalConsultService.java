@@ -1,10 +1,7 @@
 package com.example.hospital.patient.wx.api.agent.multi.service;
 
-import com.example.hospital.patient.wx.api.agent.multi.rag.MultiAgentKnowledgeBase;
-import com.example.hospital.patient.wx.api.agent.multi.rag.MultiAgentRagService;
 import com.example.hospital.patient.wx.api.agent.support.AgentUiAction;
 import com.example.hospital.patient.wx.api.agent.tool.MedicalDeptAgentTools;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -14,7 +11,6 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 @Service
@@ -36,16 +32,12 @@ public class MedicalConsultService {
             "乳房", "乳腺", "乳晕", "经期", "月经", "胀痛", "哺乳", "哺乳期"
     );
 
-    private static final List<String> EMERGENCY_DEPT_CANDIDATES = Arrays.asList("急诊科", "急诊室");
     private static final List<String> ROUTINE_DEPT_CANDIDATES = Arrays.asList(
             "心内科", "呼吸内科", "胸外科", "乳腺外科", "消化内科", "妇科"
     );
 
     @Resource
     private MedicalDeptAgentTools medicalDeptAgentTools;
-
-    @Autowired(required = false)
-    private MultiAgentRagService ragService;
 
     public ConsultResult consult(String message, Map<String, Object> memory) {
         Map<String, Object> safeMemory = safeMap(memory);
@@ -66,29 +58,7 @@ public class MedicalConsultService {
             doctorGender = "女";
         }
 
-        Map<String, Object> ragMemory = new LinkedHashMap<>();
-        if (StringUtils.hasText(symptom)) {
-            ragMemory.put("symptom", symptom);
-        }
-        if (StringUtils.hasText(patientGender)) {
-            ragMemory.put("patientGender", patientGender);
-        }
-        if (StringUtils.hasText(doctorGender)) {
-            ragMemory.put("doctorGender", doctorGender);
-        }
-        if (StringUtils.hasText(doctorAgePreference)) {
-            ragMemory.put("doctorAgePreference", doctorAgePreference);
-        }
-        if (StringUtils.hasText(recommendedDeptName)) {
-            ragMemory.put("recommendedDeptName", recommendedDeptName);
-        }
-        ragMemory.put("medicalConsultRiskLevel", urgent ? "urgent" : "routine");
-
-        String question = urgent
-                ? "胸痛有哪些危险信号和就医建议？"
-                : "胸痛通常先看什么科，常见原因有哪些？";
-        MultiAgentRagService.RagAnswer ragAnswer = ragService == null ? null : ragService.answer(question, ragMemory);
-        String explanation = ragAnswer == null ? null : ragAnswer.getAnswer();
+        String explanation = buildExplanation(urgent, recommendedDeptName);
         String reply = buildReply(explanation, urgent, recommendedDeptName, patientGender, doctorGender);
 
         ConsultResult result = new ConsultResult();
@@ -102,10 +72,20 @@ public class MedicalConsultService {
                 ? "胸痛伴随红旗症状，建议尽快线下就医"
                 : "胸痛可优先按推荐科室挂号");
         result.setMemoryPatch(buildMemoryPatch(result));
-        if (ragAnswer != null) {
-            result.setRagSources(buildSourceSummary(ragAnswer.getSnippets()));
-        }
         return result;
+    }
+
+    private String buildExplanation(boolean urgent, String recommendedDeptName) {
+        if (urgent) {
+            return "胸痛伴随气短、大汗、放射痛或晕厥等危险信号时，可能是心脏急症（如心梗、主动脉夹层），"
+                    + "建议立即前往急诊，不要仅依赖线上判断。";
+        }
+        if (StringUtils.hasText(recommendedDeptName)) {
+            return "胸痛的原因较多，包括心脏问题（心绞痛、心肌炎）、呼吸系统问题（胸膜炎、气胸）、"
+                    + "骨骼肌肉问题（肋间神经痛）等。根据你的描述，优先推荐"
+                    + recommendedDeptName + "进一步检查。";
+        }
+        return "胸痛的原因较多，建议先到心内科或呼吸内科排查，确认病因后再针对性治疗。";
     }
 
     private String buildReply(String explanation,
@@ -114,24 +94,15 @@ public class MedicalConsultService {
                              String patientGender,
                              String doctorGenderHint) {
         StringBuilder builder = new StringBuilder();
-        if (StringUtils.hasText(explanation)) {
-            builder.append(explanation.trim());
-        } else if (urgent) {
-            builder.append("你描述的胸痛有些危险信号，建议不要继续在聊天里判断，尽快线下就医或前往急诊。");
-        } else {
-            builder.append("从你说的胸痛看，先按分诊思路帮你缩小范围。");
-        }
+        builder.append(explanation);
 
         if (urgent) {
-            if (StringUtils.hasText(recommendedDeptName)) {
-                builder.append(" 当前更建议尽快去 ").append(recommendedDeptName).append("。 ");
-            }
-            builder.append("如果胸痛是突然加重、伴气短/出汗/放射痛，请直接线下就医，不要只靠线上判断。");
+            builder.append(" 如果胸痛突然加重，请直接线下就医。");
             return builder.toString();
         }
 
         if (StringUtils.hasText(recommendedDeptName)) {
-            builder.append(" 当前更建议先看 ").append(recommendedDeptName).append("。");
+            builder.append(" 当前更建议先看").append(recommendedDeptName).append("。");
         }
         if ("女".equals(patientGender) || "女".equals(doctorGenderHint)) {
             builder.append(" 如果你更在意就诊体验，我会把女性医生作为优先偏好一起考虑。");
@@ -148,29 +119,11 @@ public class MedicalConsultService {
         patch.put("medicalConsultRiskLevel", result.getRiskLevel());
         patch.put("medicalConsultAdvice", result.getReply());
         patch.put("medicalConsultRecommendation", result.getRecommendationNotice());
-        patch.put("medicalConsultRagSources", result.getRagSources());
         patch.put("medicalConsultDoctorGenderHint", result.getDoctorGenderHint());
         patch.put("doctorGender", result.getDoctorGenderHint());
         patch.put("requestedView", AgentUiAction.MEDICAL_CONSULT);
         patch.put("nluUnavailable", false);
         return patch;
-    }
-
-    private String buildSourceSummary(List<MultiAgentKnowledgeBase.KnowledgeSnippet> snippets) {
-        if (snippets == null || snippets.isEmpty()) {
-            return null;
-        }
-        StringBuilder builder = new StringBuilder();
-        for (MultiAgentKnowledgeBase.KnowledgeSnippet snippet : snippets) {
-            if (snippet == null || !StringUtils.hasText(snippet.getTitle())) {
-                continue;
-            }
-            if (builder.length() > 0) {
-                builder.append('、');
-            }
-            builder.append(snippet.getTitle());
-        }
-        return builder.length() == 0 ? null : builder.toString();
     }
 
     private List<String> loadDepartmentNames() {
@@ -277,7 +230,6 @@ public class MedicalConsultService {
         private String doctorGenderHint;
         private String symptom;
         private String recommendationNotice;
-        private String ragSources;
         private Map<String, Object> memoryPatch;
 
         public String getReply() {
@@ -334,14 +286,6 @@ public class MedicalConsultService {
 
         public void setRecommendationNotice(String recommendationNotice) {
             this.recommendationNotice = recommendationNotice;
-        }
-
-        public String getRagSources() {
-            return ragSources;
-        }
-
-        public void setRagSources(String ragSources) {
-            this.ragSources = ragSources;
         }
 
         public Map<String, Object> getMemoryPatch() {

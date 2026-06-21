@@ -30,7 +30,7 @@ class IntentSlotParser:
         self.llm_api_key = "REDACTED"
         self.llm_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
         self.llm_model = "qwen-plus"
-        self.llm_timeout = 5
+        self.llm_timeout = 3
         self.llm_min_confidence = 0.7
         self.neo4j = Neo4jManager()
 
@@ -52,6 +52,9 @@ class IntentSlotParser:
             intent = llm_result.get("intent", "unknown")
             slots = llm_result.get("slots", {})
             confidence = llm_result.get("confidence", 0.5)
+            # Dangerous intent always overrides LLM — safety check runs regardless of confidence
+            if rules._contains_any(rules._normalize(text), constants.DANGEROUS_KEYWORDS):
+                intent = "dangerous"
             if intent in ("unknown", "unsupported") and rules._contains_any(
                 rules._normalize(text), constants.REGISTRATION_KEYWORDS
             ):
@@ -160,15 +163,39 @@ class IntentSlotParser:
 
         # Medical QA: extract disease entity, query Neo4j, and format answer in Python
         # so Java doesn't need a second LLM call.
+        # Two improvements over the original:
+        #   1. Symptom → disease fallback when no disease name extracted from text
+        #   2. Selective prompt assembly by subtype (drugs / food / cure_way / …)
+        #      instead of dumping all fields
         disease_info = None
         medical_qa_answer = None
         if intent == "medical_qa":
             disease_name = slots.get("diseaseName") or rules.extract_disease_name(normalized_text)
+            matched_by = None
+            candidate_diseases = None
+            if not disease_name:
+                # Fallback: symptom → disease via Neo4j HAS_DISEASE edges
+                for sym in slots.get("symptoms", []):
+                    diseases = self.neo4j.query_disease_by_symptom(sym)
+                    if diseases:
+                        disease_name = diseases[0].get("name")
+                        matched_by = "symptom"
+                        candidate_diseases = [d.get("name") for d in diseases[:5]]
+                        slots["diseaseName"] = disease_name
+                        slots["candidateDiseases"] = candidate_diseases
+                        break
             if disease_name:
                 slots["diseaseName"] = disease_name
                 disease_info = self.neo4j.query_disease_full(disease_name)
                 if disease_info:
-                    medical_qa_answer = self._format_disease_answer(disease_info)
+                    subtype = rules.detect_medical_qa_subtype(normalized_text)
+                    disease_info["_matchedBy"] = matched_by
+                    disease_info["_subtype"] = subtype
+                    if candidate_diseases:
+                        disease_info["_candidateDiseases"] = candidate_diseases
+                    medical_qa_answer = self._format_disease_answer_selective(
+                        disease_info, subtype
+                    )
 
         # Consult depth flag — registration and consultation can co-exist.
         # e.g. "胸疼，明天挂号，开什么药" → both book & ask about medication.
@@ -262,18 +289,15 @@ class IntentSlotParser:
 
     def _build_system_prompt(self, departments: List[str], graph_context: Optional[str] = None) -> str:
         dept_list = "、".join(departments)
+        # ── Prompt cache strategy ──
+        # Static prefix (cacheable): role + departments + intents + slots + rules
+        # Dynamic suffix (non-cacheable): graph_context — varies per request
+        # Qwen/DashScope uses prefix-based auto-caching: keeping the static block
+        # first and contiguous means ~2000 chars always hit cache across requests.
         prompt = (
             "你是医院挂号NLU引擎。从用户输入中提取意图和槽位，输出严格JSON。\n"
             "\n"
             f"当前可用科室：{dept_list}\n"
-        )
-        if graph_context:
-            prompt += (
-                "\n"
-                f"[知识图谱查询结果]\n{graph_context}\n"
-                "以上图谱结果是基于真实症状-科室关联数据查询的，优先参考图谱推荐的科室。\n"
-            )
-        prompt += (
             "\n"
             "意图类型：\n"
             "- registration: 发起挂号/预约行为（如'我要挂内科''帮我预约明天的号'）。注意：'挂什么科/挂哪个科/看什么科/有哪些科室'是询问科室建议，不是挂号，应归为query_department\n"
@@ -312,6 +336,13 @@ class IntentSlotParser:
             "9. 所有症状相关咨询统一归类为registration，系统内部通过hasConsultDemand区分挂号与纯咨询。但用户问'挂什么科/看什么科/有哪些科室'时是询问科室建议，不是挂号，应归为query_department。\n"
             "10. 用户提到挂/挂号/预约/号/看诊等挂号行为词（非询问'挂什么科'）时，hasConsultDemand应为false。\n"
         )
+        # Dynamic suffix: graph query results (varies per request, appended after cacheable prefix)
+        if graph_context:
+            prompt += (
+                "\n"
+                f"[知识图谱查询结果]\n{graph_context}\n"
+                "以上图谱结果是基于真实症状-科室关联数据查询的，优先参考图谱推荐的科室。\n"
+            )
         return prompt
 
     # ── helpers ─────────────────────────────────────────────
@@ -341,7 +372,11 @@ class IntentSlotParser:
 
     @staticmethod
     def _format_disease_answer(d: dict) -> str:
-        """Format Neo4j disease data into a readable answer — no LLM needed."""
+        """Format Neo4j disease data into a readable answer — no LLM needed.
+
+        .. deprecated:: kept for backward compatibility; new code path uses
+           :meth:`_format_disease_answer_selective`.
+        """
         name = d.get("name", "")
         lines = [f"关于「{name}」："]
         if d.get("desc"):
@@ -356,6 +391,66 @@ class IntentSlotParser:
             lines.append(f"推荐饮食：{d['do_eat']}")
         if d.get("not_eat"):
             lines.append(f"忌食：{d['not_eat']}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_disease_answer_selective(d: dict, subtype: str) -> str:
+        """Format Neo4j disease data selectively by question subtype.
+
+        Instead of dumping all fields, only the relevant parts are included.
+        """
+        name = d.get("name", "")
+        matched_by = d.get("_matchedBy")
+        candidates = d.get("_candidateDiseases", [name])
+        lines = []
+
+        # ── symptom-to-disease disclaimer ──
+        if matched_by == "symptom":
+            top3 = candidates[:3]
+            lines.append(
+                f"根据你描述的症状，知识库推测可能是{'、'.join(top3)}"
+                f"（仅供参考，具体诊断请就医确认）。\n"
+                f"以下为最高匹配「{name}」的详情："
+            )
+
+        # ── selective fields ──
+        if subtype == "drugs":
+            lines.append(f"关于「{name}」的常用药物：{d.get('drugs', '暂无数据')}")
+            lines.append("具体用药请遵医嘱，不可自行购买服用。")
+        elif subtype == "not_eat":
+            lines.append(f"「{name}」患者应避免食用：{d.get('not_eat', '暂无数据')}")
+            lines.append("具体饮食建议请咨询医生或营养师。")
+        elif subtype == "do_eat":
+            lines.append(f"「{name}」患者推荐食用：{d.get('do_eat', '暂无数据')}")
+            lines.append("具体饮食建议请咨询医生或营养师。")
+        elif subtype == "cure_way":
+            lines.append(f"「{name}」的治疗方式：{d.get('cure_way', '暂无数据')}")
+            lines.append("具体治疗方案请遵医嘱。")
+        elif subtype == "prevent":
+            lines.append(f"「{name}」的预防措施：{d.get('prevent', '暂无数据')}")
+        elif subtype == "check":
+            lines.append(f"「{name}」的推荐检查项目：{d.get('check', '暂无数据')}")
+            lines.append("具体需要做哪些检查请遵医嘱。")
+        elif subtype == "cause":
+            lines.append(f"「{name}」的常见病因：{d.get('cause', '暂无数据')}")
+        elif subtype == "complication":
+            lines.append(f"关于「{name}」的并发症信息：{d.get('desc', '暂无相关数据')}")
+        else:
+            # general / desc / fallback for the old _format_disease_answer
+            lines.append(f"关于「{name}」：")
+            if d.get("desc"):
+                lines.append(f"简介：{d['desc']}")
+            if d.get("drugs"):
+                lines.append(f"常用药物：{d['drugs']}")
+            if d.get("cure_way"):
+                lines.append(f"治疗方式：{d['cure_way']}")
+            if d.get("prevent"):
+                lines.append(f"预防建议：{d['prevent']}")
+            if d.get("do_eat"):
+                lines.append(f"推荐饮食：{d['do_eat']}")
+            if d.get("not_eat"):
+                lines.append(f"忌食：{d['not_eat']}")
+
         return "\n".join(lines)
 
     @staticmethod

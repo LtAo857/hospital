@@ -1,6 +1,5 @@
 package com.example.hospital.patient.wx.api.agent.multi.service;
 
-import com.example.hospital.patient.wx.api.agent.config.AgentProperties;
 import com.example.hospital.patient.wx.api.agent.dto.AgentChatRequest;
 import com.example.hospital.patient.wx.api.agent.dto.AgentChatResponse;
 import com.example.hospital.patient.wx.api.agent.multi.config.MultiAgentProperties;
@@ -8,14 +7,13 @@ import com.example.hospital.patient.wx.api.agent.multi.memory.MultiAgentMemorySe
 import com.example.hospital.patient.wx.api.agent.multi.model.MultiAgentErrorCode;
 import com.example.hospital.patient.wx.api.agent.multi.nlu.ModelIntentParser;
 import com.example.hospital.patient.wx.api.agent.multi.nlu.ModelIntentResult;
-import com.example.hospital.patient.wx.api.agent.multi.rag.MultiAgentKnowledgeBase;
-import com.example.hospital.patient.wx.api.agent.multi.rag.MultiAgentRagService;
 import com.example.hospital.patient.wx.api.agent.multi.worker.AgentWorker;
 import com.example.hospital.patient.wx.api.agent.multi.worker.PolicyAgentWorker;
 import com.example.hospital.patient.wx.api.agent.multi.worker.ScheduleAgentWorker;
 import com.example.hospital.patient.wx.api.agent.tool.MedicalDeptAgentTools;
 import com.example.hospital.patient.wx.api.agent.tool.RegistrationAgentTools;
 import com.example.hospital.patient.wx.api.agent.tool.UserAgentTools;
+import com.example.hospital.patient.wx.api.agent.support.AgentUiAction;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -38,7 +36,6 @@ class MultiAgentRegistrationFlowIntegrationTest {
 
     private MultiAgentProperties properties;
     private MultiAgentMemoryService memoryService;
-    private MultiAgentRagService ragService;
     private MultiAgentDepartmentCatalogService departmentCatalogService;
     private ModelIntentParser modelIntentParser;
     private MedicalDeptAgentTools medicalDeptAgentTools;
@@ -62,7 +59,6 @@ class MultiAgentRegistrationFlowIntegrationTest {
             return null;
         }).when(memoryService).save(Mockito.anyString(), Mockito.anyMap());
 
-        ragService = buildTestRagService();
         modelIntentParser = Mockito.mock(ModelIntentParser.class);
 
         departmentCatalogService = Mockito.mock(MultiAgentDepartmentCatalogService.class);
@@ -79,7 +75,7 @@ class MultiAgentRegistrationFlowIntegrationTest {
         PolicyAgentWorker policyWorker = new PolicyAgentWorker(userAgentTools, registrationAgentTools);
 
         List<AgentWorker> workers = Arrays.asList(scheduleWorker, policyWorker);
-        coordinator = new MultiAgentCoordinatorService(properties, memoryService, ragService,
+        coordinator = new MultiAgentCoordinatorService(properties, memoryService,
                 departmentCatalogService, workers);
         injectField(coordinator, "modelIntentParser", modelIntentParser);
     }
@@ -111,6 +107,67 @@ class MultiAgentRegistrationFlowIntegrationTest {
         Assertions.assertNull(response.getErrorCode());
         Assertions.assertTrue(response.getToolLogs().stream()
                 .anyMatch(log -> "查询号源时段".equals(log.getName())));
+    }
+
+    // ── 1b. 多医生 → 弹出选择卡片 ──
+
+    @Test
+    void shouldPresentDoctorOptionsWhenMultipleDoctorsAvailable() {
+        givenNluReturns("registration", "牙疼", "口腔科", "明天");
+        givenDepartmentMatch();
+        givenSubDepartmentMatch();
+        givenMultipleDoctorPlans();
+        givenScheduleSlots();
+
+        AgentChatRequest request = new AgentChatRequest();
+        request.setSessionId("session-1b");
+        request.setMessage("明天牙疼挂口腔科");
+
+        AgentChatResponse response = coordinator.chat(request, 1001);
+
+        Assertions.assertEquals("slot_query", response.getState());
+        Assertions.assertFalse(response.isRequiresConfirmation());
+        Assertions.assertTrue(response.getReply().contains("请选择"));
+        Assertions.assertFalse(response.getCards().isEmpty());
+        Assertions.assertTrue(response.getCards().stream()
+                .anyMatch(c -> AgentUiAction.SELECT_DOCTOR.equals(c.getAction())));
+        Assertions.assertNotNull(response.getMemory().get("doctorOptions"));
+    }
+
+    // ── 1c. 用户选择医生后 → 继续到确认 ──
+
+    @Test
+    void shouldProceedToConfirmationAfterUserSelectsDoctor() {
+        givenNluReturns("registration", "牙疼", "口腔科", "明天");
+        givenDepartmentMatch();
+        givenSubDepartmentMatch();
+        givenMultipleDoctorPlans();
+        givenScheduleSlots();
+        givenUserHasCard();
+        givenConditionPasses();
+
+        // Round 1: get doctor options
+        AgentChatRequest req1 = new AgentChatRequest();
+        req1.setSessionId("session-1c");
+        req1.setMessage("明天牙疼挂口腔科");
+        AgentChatResponse resp1 = coordinator.chat(req1, 1001);
+        Assertions.assertEquals("slot_query", resp1.getState());
+        Assertions.assertTrue(resp1.getCards().stream()
+                .anyMatch(c -> AgentUiAction.SELECT_DOCTOR.equals(c.getAction())));
+
+        // Round 2: select doctor via card action
+        AgentChatRequest req2 = new AgentChatRequest();
+        req2.setSessionId("session-1c");
+        req2.setAction(AgentUiAction.SELECT_DOCTOR);
+        Map<String, Object> payload = new HashMap<>();
+        payload.put("doctorId", 9);
+        payload.put("doctorName", "张医生");
+        req2.setPayload(payload);
+
+        AgentChatResponse resp2 = coordinator.chat(req2, 1001);
+        Assertions.assertEquals("awaiting_confirmation", resp2.getState());
+        Assertions.assertTrue(resp2.isRequiresConfirmation());
+        Assertions.assertNotNull(resp2.getConfirmation());
     }
 
     // ── 2. 缺少科室 → 要求补充 ──
@@ -427,6 +484,21 @@ class MultiAgentRegistrationFlowIntegrationTest {
             put("birthday", "1975-05-10");
             put("tag", "专家门诊");
         }});
+        Mockito.when(registrationAgentTools.searchDoctorPlansInDay(Mockito.eq(10), Mockito.anyString()))
+                .thenReturn(doctors);
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private void givenMultipleDoctorPlans() {
+        ArrayList<HashMap> doctors = new ArrayList<>();
+        doctors.add(new HashMap() {{
+            put("id", 9);
+            put("name", "张医生");
+            put("price", "18.00");
+            put("sex", "男");
+            put("birthday", "1975-05-10");
+            put("tag", "专家门诊");
+        }});
         doctors.add(new HashMap() {{
             put("id", 11);
             put("name", "李医生");
@@ -462,13 +534,6 @@ class MultiAgentRegistrationFlowIntegrationTest {
                 .thenReturn("满足挂号条件");
     }
 
-    private MultiAgentRagService buildTestRagService() {
-        AgentProperties agentProperties = new AgentProperties();
-        agentProperties.setLlmEnabled(false);
-        MultiAgentProperties props = new MultiAgentProperties();
-        props.setRagEmbeddingEnabled(false);
-        return new MultiAgentRagService(agentProperties, props, new MultiAgentKnowledgeBase(props, null));
-    }
 
     private void injectField(Object target, String fieldName, Object value) throws Exception {
         Field field = target.getClass().getDeclaredField(fieldName);
