@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 from hospital_nlu.react_agent import ReactAgent, reset_stats, get_stats  # noqa: E402
+from hospital_nlu.report_parser import analyze_report  # noqa: E402
 
 
 agent = ReactAgent(llm_enabled=True)
@@ -42,6 +43,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/react-agent/chat":
             self._handle_chat()
             return
+        if self.path == "/report/analyze":
+            self._handle_report()
+            return
         if self.path == "/react-agent/reset":
             reset_stats()
             self._send_json({"status": "reset"})
@@ -59,13 +63,35 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(body) if body else {}
             message = str(payload.get("message", "")).strip()
             session_id = str(payload.get("sessionId", ""))
+            context = payload.get("context") if isinstance(payload.get("context"), dict) else None
             if not message:
                 self._send_json({"error": "message is required"}, status=400)
                 return
-            result = agent.chat(message, session_id)
+            result = agent.chat(message, session_id, context)
             print(f"[react] message={message[:60]}... state={result.get('state')} "
                   f"tools={len(result.get('toolLogs', []))} "
                   f"latency={result.get('_latencyMs')}ms")
+            self._send_json(result)
+        except json.JSONDecodeError:
+            self._send_json({"error": "invalid_json"}, status=400)
+
+    def _handle_report(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            try:
+                body = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                body = raw.decode("gbk")
+            payload = json.loads(body) if body else {}
+            image_base64 = str(payload.get("image", "")).strip()
+            if not image_base64:
+                self._send_json({"error": "image is required (base64)"}, status=400)
+                return
+            print(f"[report] analyzing image, size={len(image_base64)} chars")
+            result = analyze_report(image_base64)
+            print(f"[report] success={result.get('success')} indicators={len(result.get('indicators',[]))} "
+                  f"abnormal={result.get('abnormalCount')} latency={result.get('_latencyMs')}ms")
             self._send_json(result)
         except json.JSONDecodeError:
             self._send_json({"error": "invalid_json"}, status=400)

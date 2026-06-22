@@ -18,6 +18,7 @@ import com.example.hospital.patient.wx.api.agent.multi.trace.AgentTraceEntry;
 import com.example.hospital.patient.wx.api.agent.multi.worker.AgentWorker;
 import com.example.hospital.patient.wx.api.agent.multi.nlu.ModelIntentParser;
 import com.example.hospital.patient.wx.api.agent.multi.nlu.ModelIntentResult;
+import com.example.hospital.patient.wx.api.agent.multi.nlu.ReactAgentClient;
 import com.example.hospital.patient.wx.api.agent.multi.support.MultiAgentRegistrationPayloadValidator;
 import com.example.hospital.patient.wx.api.agent.support.AgentAction;
 import com.example.hospital.patient.wx.api.agent.support.AgentPlanStep;
@@ -51,6 +52,8 @@ public class MultiAgentCoordinatorService {
     private MedicalConsultService medicalConsultService;
     @Autowired(required = false)
     private ModelIntentParser modelIntentParser;
+    @Autowired(required = false)
+    private ReactAgentClient reactAgentClient;
     private final Map<MultiAgentStage, AgentWorker> workerByStage = new EnumMap<>(MultiAgentStage.class);
 
     public MultiAgentCoordinatorService(MultiAgentProperties properties,
@@ -186,6 +189,39 @@ public class MultiAgentCoordinatorService {
             payload.remove("deptSubId");
             payload.remove("deptSubName");
             payload.remove("doctorId");
+        }
+
+        // Route medical_qa and fuzzy unknown intents to Python ReAct agent (LLM autonomous tool selection)
+        String nluIntent = stringValue(memory.get("nluIntent"));
+        boolean hasSymptoms = StringUtils.hasText(stringValue(memory.get("symptom")));
+        boolean hasDeptName = StringUtils.hasText(stringValue(memory.get("deptName")));
+        // Continue multi-turn ReAct conversation: if last turn was ReAct and user isn't
+        // explicitly starting a new registration/query flow, keep routing to ReAct
+        boolean wasReactLastTurn = StringUtils.hasText(stringValue(memory.get("_lastAssistantReply")));
+        boolean isExplicitNewIntent = "registration".equals(nluIntent) || "query_doctor".equals(nluIntent)
+                || "query_department".equals(nluIntent) || "query_message".equals(nluIntent)
+                || "query_user_card".equals(nluIntent) || "dangerous".equals(nluIntent)
+                || "explain_recommendation".equals(nluIntent)
+                || containsAny(safeRequest.getMessage(), "挂", "预约", "号源");
+        if (("medical_qa".equals(nluIntent)
+                || ("unknown".equals(nluIntent) && hasSymptoms && !hasDeptName)
+                || (wasReactLastTurn && !isExplicitNewIntent))
+                && reactAgentClient != null) {
+            Optional<AgentChatResponse> reactResult = reactAgentClient.chat(safeRequest.getMessage(), sessionId, memory);
+            if (reactResult.isPresent()) {
+                AgentChatResponse response = reactResult.get();
+                response.setSessionId(sessionId);
+                // Save last assistant reply for next turn's context
+                if (StringUtils.hasText(response.getReply())) {
+                    memory.put("_lastAssistantReply", response.getReply());
+                }
+                // Save conversation history for full multi-turn LLM context
+                if (response.getMemory() != null && response.getMemory().get("_reactHistory") instanceof List) {
+                    memory.put("_reactHistory", response.getMemory().get("_reactHistory"));
+                }
+                memoryService.save(sessionId, memory);
+                return response;
+            }
         }
 
         // Non-registration intents are handled directly without entering the worker pipeline

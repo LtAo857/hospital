@@ -1,8 +1,16 @@
 <template>
 	<view class="page">
 		<view class="hero-card">
-			<view class="hero-title">AI挂号助手</view>
-			<view class="hero-desc">一期骨架版：支持查科室、查医生、查号源，并在确认后挂号。</view>
+			<view class="hero-title">AI 智能助手</view>
+			<view class="hero-desc">NLU 语义理解 → 意图识别 → 智能路由</view>
+			<view class="hero-tags">
+				<text class="hero-tag tag-reg">挂号</text>
+				<text class="hero-tag tag-query">查科室/医生</text>
+				<text class="hero-tag tag-consult">医学咨询</text>
+				<text class="hero-tag tag-react">ReAct 推理</text>
+				<text class="hero-tag tag-report">化验单识别</text>
+			</view>
+			<view class="hero-detail">支持 NLU 意图解析 + Worker 流水线挂号（科室匹配→诊室→日期→医生→号源→确认），也支持 ReAct 自主推理模式进行症状鉴别诊断（含 15 种症状 × 50+ 疾病映射），点击 📷 可上传检验报告单图片进行智能分析。</view>
 		</view>
 
 		<scroll-view class="message-list" scroll-y :scroll-into-view="scrollAnchor">
@@ -77,6 +85,7 @@
 		</view> -->
 
 		<view class="composer">
+			<button class="composer-upload-btn" @tap="chooseReportImage" :disabled="reportAnalyzing">{{ reportAnalyzing ? '识别中…' : '📷' }}</button>
 			<input class="composer-input" v-model="inputText" confirm-type="send" placeholder="例如：帮我挂明天内科的号" @confirm="submitText" />
 			<button class="composer-btn" @tap="submitText">发送</button>
 		</view>
@@ -102,6 +111,7 @@ export default {
 				errorMessage: ''
 			},
 			streamTimer: null,
+			reportAnalyzing: false,
 			submitting: false,
 			scrollAnchor: 'anchor-bottom'
 		};
@@ -223,7 +233,65 @@ export default {
 				currentPage: '/agent/chat/chat'
 			});
 		},
-		chat(data) {
+		chooseReportImage() {
+				if (this.reportAnalyzing) return;
+				uni.chooseImage({
+					count: 1,
+					sizeType: ['compressed'],
+					sourceType: ['album', 'camera'],
+					success: (res) => {
+						let tempPath = res.tempFilePaths[0];
+						uni.compressImage({
+							src: tempPath,
+							quality: 80,
+							success: (compressRes) => {
+								this.imageToBase64(compressRes.tempFilePath, (base64) => {
+									this.analyzeReport(base64);
+								});
+							},
+							fail: () => {
+								this.imageToBase64(tempPath, (base64) => {
+									this.analyzeReport(base64);
+								});
+							}
+						});
+					}
+				});
+			},
+			imageToBase64(path, callback) {
+				uni.getFileSystemManager().readFile({
+					filePath: path,
+					encoding: 'base64',
+					success: (res) => {
+						callback(res.data);
+					},
+					fail: () => {
+						uni.showToast({ title: '图片读取失败', icon: 'none' });
+					}
+				});
+			},
+			analyzeReport(base64) {
+				this.reportAnalyzing = true;
+				this.messages.push({ role: 'user', content: '[上传了检验报告单图片]' });
+				this.scrollToBottom();
+				this.ajax(
+					this.api.agentReportAnalyze,
+					'POST',
+					{ image: base64 },
+					(resp) => {
+						this.reportAnalyzing = false;
+						let result = resp.data.result || {};
+						let text = result.interpretation || '报告分析未能生成结果';
+						this.appendAssistantMessageStreaming(text);
+					},
+					false,
+					() => {
+						this.reportAnalyzing = false;
+						uni.showToast({ title: '分析失败，请重试', icon: 'none' });
+					}
+				);
+			},
+			chat(data) {
 			let request = {
 				sessionId: this.sessionId,
 				...data
@@ -287,6 +355,29 @@ export default {
 	font-size: 24rpx;
 	color: #666;
 	line-height: 1.6;
+}
+.hero-tags {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 12rpx;
+	margin-top: 16rpx;
+}
+.hero-tag {
+	font-size: 22rpx;
+	padding: 6rpx 16rpx;
+	border-radius: 20rpx;
+	line-height: 1.4;
+}
+.tag-reg { background: #e8f5e9; color: #2e7d32; }
+.tag-query { background: #e3f2fd; color: #1565c0; }
+.tag-consult { background: #fff3e0; color: #e65100; }
+.tag-react { background: #f3e5f5; color: #7b1fa2; }
+.tag-report { background: #fce4ec; color: #c62828; }
+.hero-detail {
+	margin-top: 14rpx;
+	font-size: 22rpx;
+	color: #999;
+	line-height: 1.7;
 }
 .message-list {
 	flex: 1;
@@ -478,6 +569,23 @@ export default {
 	font-size: 26rpx;
 	border: none;
 }
+.composer-upload-btn {
+	width: 72rpx;
+	height: 72rpx;
+	border-radius: 16rpx;
+	background: #fff;
+	color: #1296db;
+	font-size: 32rpx;
+	border: 1rpx solid #dceefe;
+	line-height: 72rpx;
+	padding: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	}
+.composer-upload-btn[disabled] {
+	opacity: 0.6;
+	}
 .slim {
 	padding-top: 20rpx;
 	padding-bottom: 20rpx;

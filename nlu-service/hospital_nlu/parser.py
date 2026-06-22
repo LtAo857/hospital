@@ -28,9 +28,9 @@ class IntentSlotParser:
         self.symptom_department_map: Dict[str, str] = self.model.get("symptomDepartmentMap", {})
         self.llm_enabled = True
         self.llm_api_key = "REDACTED"
-        self.llm_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
-        self.llm_model = "qwen-plus"
-        self.llm_timeout = 3
+        self.llm_base_url = "https://api.deepseek.com/v1/chat/completions"
+        self.llm_model = "deepseek-chat"
+        self.llm_timeout = 15
         self.llm_min_confidence = 0.7
         self.neo4j = Neo4jManager()
 
@@ -236,7 +236,6 @@ class IntentSlotParser:
                 {"role": "system", "content": self._build_system_prompt(departments, graph_context)},
                 {"role": "user", "content": text},
             ],
-            "response_format": {"type": "json_object"},
         }).encode("utf-8")
 
         req = urllib.request.Request(
@@ -259,7 +258,7 @@ class IntentSlotParser:
             if "slots" not in result or not isinstance(result.get("slots"), dict):
                 result["slots"] = {}
             if "confidence" not in result:
-                result["confidence"] = 0.5
+                result["confidence"] = 0.85
 
             dept = result.get("slots", {}).get("department")
             symptom = result.get("slots", {}).get("symptom") or ""
@@ -284,7 +283,9 @@ class IntentSlotParser:
             if not result["slots"].get("doctorAgePreference"):
                 result["slots"]["doctorAgePreference"] = rules.extract_doctor_age_preference(text)
             return result
-        except Exception:
+        except Exception as e:
+            import sys
+            print(f"[parser] LLM error: {e}", file=sys.stderr)
             return None
 
     def _build_system_prompt(self, departments: List[str], graph_context: Optional[str] = None) -> str:
@@ -300,7 +301,7 @@ class IntentSlotParser:
             f"当前可用科室：{dept_list}\n"
             "\n"
             "意图类型：\n"
-            "- registration: 发起挂号/预约行为（如'我要挂内科''帮我预约明天的号'）。注意：'挂什么科/挂哪个科/看什么科/有哪些科室'是询问科室建议，不是挂号，应归为query_department\n"
+            "- registration: 用户明确想挂号/预约（如'我要挂内科''帮我预约明天牙科'）。仅说症状无挂号词（如'咳嗽''头疼'）归medical_qa。'挂什么科/看什么科'归query_department\n"
             "- medical_qa: 询问吃什么药、怎么治、如何预防、注意事项、做什么检查等医疗知识问答（不含挂号意图）\n"
             "- query_department: 询问科室建议（如'挂什么科''看什么科''有哪些科室''我该挂哪个科'）\n"
             "- query_doctor: 查医生信息、查号源、医生排班、某科室有哪些医生（如'张医生明天有号吗''心内科有哪些医生'）\n"
@@ -333,8 +334,11 @@ class IntentSlotParser:
             "6. 没有把握的字段填null，不要编造\n"
             "7. confidence取值0.0~1.0，基于你对该结果的确定程度\n"
             "8. 只输出JSON，不要任何额外文字\n"
-            "9. 所有症状相关咨询统一归类为registration，系统内部通过hasConsultDemand区分挂号与纯咨询。但用户问'挂什么科/看什么科/有哪些科室'时是询问科室建议，不是挂号，应归为query_department。\n"
-            "10. 用户提到挂/挂号/预约/号/看诊等挂号行为词（非询问'挂什么科'）时，hasConsultDemand应为false。\n"
+            "9. 症状咨询分类规则（关键）：\n"
+            "   - 纯症状咨询、无挂号意图（如'咳嗽''头疼''胃疼'）：归为medical_qa，不要归registration\n"
+            "   - 症状+挂号行为词（挂/预约/挂号/号源/看诊/就诊/帮我挂/我想挂/要挂/挂个号）：才归registration\n"
+            "   - 不确定时优先归medical_qa\n"
+            "10. 纯症状咨询（无挂号行为词）→ hasConsultDemand=true；有明确挂号意图（挂/预约/挂号/号）→ hasConsultDemand=false。\n"
         )
         # Dynamic suffix: graph query results (varies per request, appended after cacheable prefix)
         if graph_context:

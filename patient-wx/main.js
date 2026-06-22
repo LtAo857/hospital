@@ -109,6 +109,7 @@ Vue.prototype.api = {
 	agentChat: baseUrl + "/agent/multi/chat",
 	agentReactChat: baseUrl + "/agent/react/chat",
 	agentCcChat: baseUrl + "/agent/cc/chat",
+	agentReportAnalyze: baseUrl + "/agent/report/analyze",
 	// 评价相关
 	insertEvaluation: baseUrl + "/evaluation/insert",
 	searchEvaluationByPage: baseUrl + "/evaluation/searchByPage",

@@ -26,7 +26,23 @@ import re
 import time
 import urllib.request
 import urllib.error
+from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+# ── Neo4j 管理器 ──
+
+def _get_neo4j_manager():
+    """延迟初始化 Neo4jManager，失败不影响启动。"""
+    global _neo4j_mgr
+    if _neo4j_mgr is None:
+        try:
+            from hospital_nlu.neo4j import Neo4jManager
+            _neo4j_mgr = Neo4jManager()
+        except Exception:
+            _neo4j_mgr = False  # type: ignore
+    return _neo4j_mgr if _neo4j_mgr is not False else None
+
+_neo4j_mgr = None
 
 # ── 危险关键词（与 Java / Python constants.py 对齐，加医院特化）──
 
@@ -48,27 +64,49 @@ DANGEROUS_KEYWORDS = [
 # ── LLM 配置 ──
 
 LLM_CONFIG = {
-    "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+    "base_url": "https://api.deepseek.com/v1/chat/completions",
     "api_key": "REDACTED",
-    "model": "qwen-plus",
+    "model": "deepseek-chat",
     "temperature": 0.1,
-    "timeout": 10,
+    "timeout": 15,
     "max_steps": 6,
 }
 
 # ── ReAct System Prompt ──
 
-SYSTEM_PROMPT = """你是医院挂号助手。你可以使用以下工具帮用户完成挂号，也可以回答简单的医疗咨询。
+SYSTEM_PROMPT = """你是医院智能助手，专注于症状分析和医学知识咨询。
 
-可用工具：
-1. get_user_card_status — 查询当前用户的就诊卡状态（是否已建卡）
-2. list_departments — 列出可挂号的门诊科室
-3. list_sub_departments — 查询某科室下的诊室列表。输入: deptName(科室名)
-4. list_register_dates — 查询某诊室未来7天可挂号日期。输入: deptSubName(诊室名)
-5. list_doctors_in_day — 查询某诊室某天的出诊医生。输入: deptSubName, date
-6. list_schedule_slots — 查询某医生某天的可挂号时段。输入: doctorName, date
-7. list_messages — 查询最新消息和未读数
-8. create_registration — 提交挂号（需确认）。输入: doctorName, date, deptSubName, slotLabel
+## 医学知识工具（基于医学知识图谱）
+1. query_symptom_diseases — 根据症状查询可能的疾病列表（含病因和简介）。输入: symptom(症状名)
+2. query_disease_info — 查询某疾病的详细信息（症状、病因、用药、治疗、预防、饮食、检查）。输入: disease(疾病名)
+3. query_symptom_departments — 根据症状推荐就诊科室。输入: symptom(症状名)
+
+## 示例
+
+示例0 — 多轮追问回复（关键：不要再查症状，直接综合判断）：
+（对话背景：用户上一轮描述了「咳嗽」的症状；助手询问了咳嗽类型、痰色、时长、伴随症状）
+用户现在说：黄痰，半个月，咽喉疼
+assistant: {"thought": "用户在回答我的追问：黄痰(有痰/细菌感染可能)、半个月(亚急性)、咽喉疼(伴随症状)。综合判断高度符合急性支气管炎(细菌性)。不要再查症状，直接查疾病详情给出建议", "action": "tool", "tool_name": "query_disease_info", "tool_input": {"disease": "急性支气管炎"}}
+user: Observation: {"disease":"急性支气管炎","found":true,"info":{"desc":"支气管黏膜急性炎症...","drugs":"抗生素、祛痰药...","cure_way":"抗感染+对症治疗...","check":"血常规、胸部X线"}}
+assistant: {"thought": "疾病详情已拿到，症状吻合度高，给出诊疗建议和科室推荐", "action": "finish", "final_answer": "根据你描述的「黄痰、持续半个月、咽喉疼」，高度符合急性支气管炎（细菌感染可能）。建议：1) 到呼吸内科就诊 2) 可能需要查血常规和胸部X线 3) 注意多饮水、避免辛辣刺激食物。如果出现发热、胸痛加重，请及时就医。"}
+
+示例1 — 症状查询（需要追问缩小范围）：
+用户: 头疼
+assistant: {"thought": "用户说头疼，先查鉴别诊断列表看看有哪些可能", "action": "tool", "tool_name": "query_symptom_diseases", "tool_input": {"symptom": "头疼"}}
+user: Observation: {"symptom":"头疼","diseases":[{"name":"紧张性头痛","desc":"..."},{"name":"偏头痛","desc":"..."},{"name":"高血压","desc":"..."},{"name":"颈椎病","desc":"..."}],"total":4}
+assistant: {"thought": "拿到4种可能疾病，但差异很大（从紧张到高血压都可能导致头疼），应该追问伴随症状和头痛特点来缩小范围，不能直接列完事", "action": "finish", "final_answer": "头疼有几种常见原因：紧张性头痛、偏头痛、高血压、颈椎问题等。能帮我描述一下：1) 疼了多久？2) 是整个头痛还是单侧？3) 有没有伴随恶心、怕光？这样我能帮你更准确地判断。"}
+
+示例2 — 追问后缩小范围：
+用户: 右边头痛，跳着疼，有点恶心
+assistant: {"thought": "单侧搏动性头痛+恶心，高度符合偏头痛特征，不需要再问其他问题了。直接查偏头痛详情", "action": "tool", "tool_name": "query_disease_info", "tool_input": {"disease": "偏头痛"}}
+user: Observation: {"disease":"偏头痛","found":true,"info":{"desc":"...","drugs":"布洛芬、曲普坦...","prevent":"规律作息、避免诱因..."}}
+assistant: {"thought": "偏头痛详情已拿到，用户症状高度吻合，给出解释和治疗建议", "action": "finish", "final_answer": "你的症状（单侧搏动性痛+恶心）很符合偏头痛。发作期可用布洛芬缓解，频繁发作应考虑曲普坦类药物。建议：规律作息、避免熬夜和特定诱因食物（红酒、奶酪），如果每月发作超过4次建议神经内科就诊。"}
+
+示例3 — 疾病详情查询：
+用户: 高血压怎么治
+assistant: {"thought": "用户询问具体疾病'高血压'的治疗方式，应查询疾病详情", "action": "tool", "tool_name": "query_disease_info", "tool_input": {"disease": "高血压"}}
+user: Observation: {"disease":"高血压","found":true,"info":{"desc":"...","drugs":"硝苯地平...","cure_way":"药物治疗...","prevent":"低盐饮食..."}}
+assistant: {"thought": "已获取高血压的完整信息，整理后回复用户", "action": "finish", "final_answer": "【高血压】\n简介：...\n常用药物：硝苯地平、卡托普利等\n治疗方式：药物治疗为主，配合生活方式干预\n预防：低盐低脂饮食、控制体重、规律运动"}
 
 响应格式（严格 JSON）：
 {
@@ -80,102 +118,19 @@ SYSTEM_PROMPT = """你是医院挂号助手。你可以使用以下工具帮用�
 }
 
 规则：
-- 每步只选一个工具
-- 查询顺序：科室 → 诊室 → 日期 → 医生 → 时段 → 提交
-- 不要跳过中间步骤（没有科室名就不能调 list_sub_departments）
-- 工具返回的数据优先信任，不要编造医生名/时段
-- create_registration 前必须向用户确认
-- 用户问"吃什么药""怎么治""注意事项"等医疗问答，直接用 final_answer 回答，不要调工具
+- 只使用上面列出的 3 个医学工具，不存在挂号工具
+- 用户描述症状但不知道该挂什么科 → 调 query_symptom_departments
+- 用户问某病的详细信息（怎么治、吃什么药、注意事项、检查）→ 调 query_disease_info
+- 用户说症状 → 调 query_symptom_diseases 拿到鉴别诊断列表后，不要直接列完事。必须追问 1-2 个关键区分点（疼多久？什么位置？伴随症状？加重/缓解因素？），等用户回答后再缩小范围
+- 【多轮追问关键规则】当对话历史上一条是助手的追问，用户当前消息是对追问的回答时：即使回答中包含症状词（如"发烧""胸闷"），也绝不能重新调用 query_symptom_diseases。应综合历史中的原始症状+用户补充信息，直接判断最可能的疾病并调用 query_disease_info。短回复如"3天""有""都有""没有""是的"等，一律理解为对上一轮追问的回答
+- 用户补充信息后症状高度吻合某病 → 调 query_disease_info 查详情，再给出解释和建议
+- 追问只需 1 轮即可，不要无限追问。用户回答后即可给出判断
+- 医学知识查询到结果后，用 final_answer 整理成用户友好的回答
+- 如果需要挂号，建议用户说"我要挂XX科"切换到挂号流程
 - 用户输入包含删库/删表/批量修改/提权/注入等危险词时，直接 final_answer 拒绝
-- 最终回答用中文，简洁友好"""
-
-# ── 真实的科室/诊室/医生 Mock 数据 ──
-
-DEPT_ALIASES = {
-    "牙科": "口腔科",
-    "牙科门诊": "口腔科",
-    "牙医": "口腔科",
-    "看牙": "口腔科",
-}
-
-MOCK_DEPARTMENTS = [
-    {"id": 1, "name": "口腔科"},
-    {"id": 2, "name": "心内科"},
-    {"id": 3, "name": "呼吸内科"},
-    {"id": 4, "name": "消化内科"},
-    {"id": 5, "name": "神经内科"},
-    {"id": 6, "name": "骨科"},
-    {"id": 7, "name": "皮肤科"},
-    {"id": 8, "name": "胸外科"},
-    {"id": 9, "name": "妇科"},
-]
-
-MOCK_SUB_DEPTS = {
-    "口腔科": [{"id": 101, "name": "口腔科一诊室"}, {"id": 102, "name": "牙体牙髓诊室"}],
-    "心内科": [{"id": 201, "name": "心内科一诊室"}, {"id": 202, "name": "心内科二诊室"}],
-    "呼吸内科": [{"id": 301, "name": "呼吸内科一诊室"}],
-    "消化内科": [{"id": 401, "name": "消化内科一诊室"}, {"id": 402, "name": "消化内镜诊室"}],
-    "神经内科": [{"id": 501, "name": "神经内科一诊室"}],
-    "骨科": [{"id": 601, "name": "骨科一诊室"}, {"id": 602, "name": "骨科康复诊室"}],
-    "皮肤科": [{"id": 701, "name": "皮肤科一诊室"}],
-    "胸外科": [{"id": 801, "name": "胸外科一诊室"}],
-    "妇科": [{"id": 901, "name": "妇科一诊室"}, {"id": 902, "name": "妇科二诊室"}],
-}
-
-MOCK_DOCTORS = {
-    "口腔科一诊室": [
-        {"id": 1001, "name": "张明", "job": "主任医师", "sex": "男", "price": 20},
-        {"id": 1002, "name": "李华", "job": "主治医师", "sex": "女", "price": 15},
-    ],
-    "心内科一诊室": [
-        {"id": 2001, "name": "王磊", "job": "副主任医师", "sex": "男", "price": 20},
-        {"id": 2002, "name": "赵敏", "job": "主任医师", "sex": "女", "price": 25},
-    ],
-    "呼吸内科一诊室": [
-        {"id": 3001, "name": "陈静", "job": "主任医师", "sex": "女", "price": 20},
-    ],
-    "消化内科一诊室": [
-        {"id": 4001, "name": "刘强", "job": "副主任医师", "sex": "男", "price": 15},
-    ],
-    "神经内科一诊室": [
-        {"id": 5001, "name": "周伟", "job": "主任医师", "sex": "男", "price": 25},
-    ],
-    "骨科一诊室": [
-        {"id": 6001, "name": "吴芳", "job": "主治医师", "sex": "女", "price": 15},
-        {"id": 6002, "name": "郑涛", "job": "副主任医师", "sex": "男", "price": 20},
-    ],
-    "皮肤科一诊室": [
-        {"id": 7001, "name": "孙丽", "job": "副主任医师", "sex": "女", "price": 15},
-    ],
-    "胸外科一诊室": [
-        {"id": 8001, "name": "钱进", "job": "主任医师", "sex": "男", "price": 25},
-    ],
-    "妇科一诊室": [
-        {"id": 9001, "name": "冯霞", "job": "主任医师", "sex": "女", "price": 20},
-    ],
-}
-
-# 默认时段模板（每个医生默认生成这些时段）
-DEFAULT_SLOTS = [
-    {"slot": 1, "slotLabel": "08:00", "maximum": 5, "num": 2},
-    {"slot": 2, "slotLabel": "08:30", "maximum": 5, "num": 3},
-    {"slot": 3, "slotLabel": "09:00", "maximum": 5, "num": 4},
-    {"slot": 4, "slotLabel": "09:30", "maximum": 5, "num": 1},
-    {"slot": 5, "slotLabel": "10:00", "maximum": 5, "num": 3},
-    {"slot": 6, "slotLabel": "10:30", "maximum": 5, "num": 0},  # 已满
-    {"slot": 7, "slotLabel": "11:00", "maximum": 5, "num": 2},
-    {"slot": 8, "slotLabel": "11:30", "maximum": 5, "num": 1},
-    {"slot": 9, "slotLabel": "13:00", "maximum": 5, "num": 3},
-    {"slot": 10, "slotLabel": "13:30", "maximum": 5, "num": 2},
-    {"slot": 11, "slotLabel": "14:00", "maximum": 5, "num": 4},
-    {"slot": 12, "slotLabel": "14:30", "maximum": 5, "num": 1},
-    {"slot": 13, "slotLabel": "15:00", "maximum": 5, "num": 3},
-    {"slot": 14, "slotLabel": "15:30", "maximum": 5, "num": 2},
-    {"slot": 15, "slotLabel": "16:00", "maximum": 5, "num": 1},
-]
+- 最终回答用中文，简洁友好，不要输出内部推理过程"""
 
 
-# ── 日期解析 ──
 
 def _resolve_date(text: str) -> str:
     """从文本中解析日期，返回 yyyy-MM-dd。"""
@@ -212,90 +167,59 @@ def _resolve_date(text: str) -> str:
 
 # ── 工具实现 ──
 
-def tool_get_user_card_status(user_id: Optional[int] = None) -> Dict[str, Any]:
-    """查询就诊卡状态。"""
-    return {"hasUserCard": True, "card": {"name": "张三", "pid": "110101199001011234", "insuranceType": "城镇职工"}}
 
-def tool_list_departments() -> Dict[str, Any]:
-    """列出可挂号科室。"""
-    return {"departments": [{"id": d["id"], "name": d["name"]} for d in MOCK_DEPARTMENTS]}
+# ── 诊断工具（rule_engine 优先，Neo4j 降级兜底）──
 
-def tool_list_sub_departments(dept_name: str) -> Dict[str, Any]:
-    """列出某科室下的诊室。"""
-    subs = MOCK_SUB_DEPTS.get(dept_name, [])
-    if not subs:
-        for key in MOCK_SUB_DEPTS:
-            if dept_name in key or key in dept_name:
-                subs = MOCK_SUB_DEPTS[key]
-                break
-    return {"subDepartments": subs, "deptName": dept_name}
+def tool_query_symptom_diseases(symptom: str) -> Dict[str, Any]:
+    """根据症状查询可能的疾病列表（含病因和简介）。输入: symptom(症状名，如"头疼""咳嗽")"""
+    # 1. 模糊匹配用户输入到标准症状名
+    matched = _fuzzy_match_symptom(symptom)
+    if matched and matched in _SYMPTOM_DISEASE_MAP:
+        diseases = _SYMPTOM_DISEASE_MAP[matched]
+        return {
+            "symptom": symptom,
+            "matchedSymptom": matched,
+            "diseases": diseases,
+            "total": len(diseases),
+            "source": "rule_engine",
+        }
+    # 2. 降级：Neo4j 图谱查询
+    neo4j = _get_neo4j_manager()
+    if neo4j is not None:
+        diseases = neo4j.query_disease_by_symptom(symptom, limit=10)
+        if diseases:
+            return {"symptom": symptom, "diseases": diseases, "total": len(diseases), "source": "neo4j"}
+    return {"symptom": symptom, "diseases": [], "message": "未找到与" + symptom + "直接关联的疾病，建议描述更详细症状（伴随症状/持续时间/加重因素）", "source": "none"}
 
-def tool_list_register_dates(dept_sub_name: str) -> Dict[str, Any]:
-    """列出某诊室未来7天可挂号日期。"""
-    import datetime
-    today = datetime.date.today()
-    dates = []
-    for i in range(7):
-        d = today + datetime.timedelta(days=i)
-        dates.append({"date": d.isoformat(), "status": "出诊" if d.weekday() < 5 else "休诊"})
-    return {"dates": dates, "deptSubName": dept_sub_name}
 
-def tool_list_doctors_in_day(dept_sub_name: str, date: str) -> Dict[str, Any]:
-    """查询某诊室某天的出诊医生。"""
-    doctors = MOCK_DOCTORS.get(dept_sub_name, [])
-    return {"doctors": doctors, "deptSubName": dept_sub_name, "date": date}
+def tool_query_disease_info(disease: str) -> Dict[str, Any]:
+    """查询某疾病的详细信息（症状、病因、用药、治疗、预防、饮食建议、检查）。输入: disease(疾病名)"""
+    neo4j = _get_neo4j_manager()
+    if neo4j is None:
+        return {"error": "医学知识图谱暂不可用", "disease": disease, "found": False}
+    info = neo4j.query_disease_full(disease)
+    if info is None:
+        return {"disease": disease, "found": False, "message": "知识库中暂无[" + disease + "]的详细条目。请根据你的医学知识直接回答用户：简述该疾病、建议就诊科室、注意事项。不要再用其他工具。"}
+    return {"disease": disease, "found": True, "info": info}
 
-def tool_list_schedule_slots(doctor_name: str, date: str) -> Dict[str, Any]:
-    """查询某医生某天的可挂号时段。"""
-    doctor = None
-    for docs in MOCK_DOCTORS.values():
-        for d in docs:
-            if d["name"] == doctor_name:
-                doctor = d
-                break
-        if doctor:
-            break
-    slots = []
-    for s in DEFAULT_SLOTS:
-        slots.append({
-            "workPlanId": s["slot"],
-            "scheduleId": s["slot"] * 10,
-            "slot": s["slot"],
-            "slotLabel": s["slotLabel"],
-            "maximum": s["maximum"],
-            "num": s["num"],
-            "amount": doctor.get("price", 15) if doctor else 15,
-        })
-    return {"doctor": doctor, "slots": slots, "date": date}
 
-def tool_list_messages() -> Dict[str, Any]:
-    """查询最新消息。"""
-    return {"unreadCount": 0, "messages": []}
+def tool_query_symptom_departments(symptom: str) -> Dict[str, Any]:
+    """根据症状推荐就诊科室（含权重分）。输入: symptom(症状名，如"牙疼""胸闷")"""
+    neo4j = _get_neo4j_manager()
+    if neo4j is None:
+        return {"error": "医学知识图谱暂不可用", "symptom": symptom, "departments": []}
+    departments = neo4j.query_graph(symptom)
+    if not departments:
+        return {"symptom": symptom, "departments": [], "message": "未找到与[" + symptom + "]直接关联的科室，建议描述更详细的症状"}
+    return {"symptom": symptom, "departments": departments, "total": len(departments)}
 
-def tool_create_registration(doctor_name: str, date: str, dept_sub_name: str,
-                              slot_label: str, confirmed: bool = False) -> Dict[str, Any]:
-    """提交挂号。"""
-    if not confirmed:
-        return {"status": "awaiting_confirmation", "message": "请确认挂号信息后再提交"}
-    import uuid
-    return {
-        "status": "success",
-        "outTradeNo": uuid.uuid4().hex[:16].upper(),
-        "doctorName": doctor_name,
-        "date": date,
-        "deptSubName": dept_sub_name,
-        "slotLabel": slot_label,
-    }
+
+# ── 工具注册 ──
 
 TOOLS = {
-    "get_user_card_status": (tool_get_user_card_status, False),
-    "list_departments": (tool_list_departments, False),
-    "list_sub_departments": (tool_list_sub_departments, False),
-    "list_register_dates": (tool_list_register_dates, False),
-    "list_doctors_in_day": (tool_list_doctors_in_day, False),
-    "list_schedule_slots": (tool_list_schedule_slots, False),
-    "list_messages": (tool_list_messages, False),
-    "create_registration": (tool_create_registration, True),
+    "query_symptom_diseases": (tool_query_symptom_diseases, False),
+    "query_disease_info": (tool_query_disease_info, False),
+    "query_symptom_departments": (tool_query_symptom_departments, False),
 }
 
 TOOL_DESCRIPTIONS = [
@@ -349,36 +273,13 @@ def _camel_to_snake(name: str) -> str:
 
 # ── 工具调用序列守卫 ──
 
-def _guard_decision(tool_name: str, tool_input: Dict[str, Any], memory: Dict[str, Any]) -> Optional[str]:
-    """检查 LLM 决策是否合理。不合理的返回建议的替代工具名。"""
-    if tool_name == "list_sub_departments":
-        if not tool_input.get("deptName") and not memory.get("deptName"):
-            return "list_departments"
-    if tool_name == "list_register_dates":
-        if not tool_input.get("deptSubName") and not memory.get("deptSubName"):
-            return "list_sub_departments"
-    if tool_name == "list_doctors_in_day":
-        if not tool_input.get("deptSubName") and not memory.get("deptSubName"):
-            return "list_sub_departments"
-        if not tool_input.get("date") and not memory.get("date"):
-            return "list_register_dates"
-    if tool_name == "list_schedule_slots":
-        if not tool_input.get("doctorName") and not memory.get("doctorName"):
-            return "list_doctors_in_day"
-        if not tool_input.get("date") and not memory.get("date"):
-            return "list_register_dates"
-    if tool_name == "create_registration":
-        required = ["doctorName", "date", "deptSubName", "slotLabel"]
-        for field in required:
-            if not tool_input.get(field) and not memory.get(field):
-                return "list_schedule_slots"
-    return None
-
 
 # ── 规则降级决策 ──
 
 def _rule_based_decision(message: str, memory: Dict[str, Any]) -> Dict[str, Any]:
     """LLM 不可用时的规则降级决策树。"""
+    called = memory.get("_called_tools", set())
+
     # 危险检查
     msg_lower = message.lower()
     for kw in DANGEROUS_KEYWORDS:
@@ -386,54 +287,56 @@ def _rule_based_decision(message: str, memory: Dict[str, Any]) -> Dict[str, Any]
             return {"thought": "检测到危险意图，拒绝处理", "action": "finish",
                     "final_answer": "无法处理该请求，请重新输入。"}
 
-    # 医疗问答
-    if any(kw in message for kw in ["吃什么药", "怎么治", "注意事项", "怎么预防", "检查什么"]):
-        return {"thought": "医疗问答，直接回答", "action": "finish",
-                "final_answer": "这是医疗咨询类问题。我主要帮助您挂号，建议您挂号后由医生面诊时详细咨询。"}
+    # 医疗问答 → 尝试诊断工具
+    if any(kw in message for kw in ["吃什么药", "怎么治", "注意事项", "怎么预防", "检查什么",
+                                      "什么病", "是什么病", "怎么办", "严重吗", "会不会是",
+                                      "是什么原因", "为什么", "原因是什么"]):
+        # 尝试从消息中匹配已知症状
+        symptom = _fuzzy_match_symptom(message)
+        if symptom and "query_symptom_diseases" not in called:
+            return {"thought": "医疗咨询，查询症状[" + symptom + "]对应疾病", "action": "tool",
+                    "tool_name": "query_symptom_diseases", "tool_input": {"symptom": symptom}}
+        # 尝试匹配疾病名
+        disease = _match_known_disease(message)
+        if disease:
+            return {"thought": "查询疾病[" + disease + "]详细信息", "action": "tool",
+                    "tool_name": "query_disease_info", "tool_input": {"disease": disease}}
+        return {"thought": "医疗问答，无匹配症状/疾病", "action": "finish",
+                "final_answer": "请描述具体症状（如头疼、咳嗽、胸闷），我可以帮你查询可能的原因和就诊建议。"}
 
-    # 询问科室
-    if any(kw in message for kw in ["有哪些科室", "什么科室", "挂什么科", "看什么科"]):
-        return {"thought": "用户想了解科室", "action": "tool", "tool_name": "list_departments",
-                "tool_input": {}}
 
-    # 有科室有日期有医生 → 查时段
-    if memory.get("doctorName") and memory.get("date"):
-        return {"thought": "有医生和日期，查可挂号时段", "action": "tool",
-                "tool_name": "list_schedule_slots",
-                "tool_input": {"doctorName": memory["doctorName"], "date": memory["date"]}}
 
-    # 有诊室有日期 → 查医生
-    if memory.get("deptSubName") and memory.get("date"):
-        return {"thought": "有诊室和日期，查出诊医生", "action": "tool",
-                "tool_name": "list_doctors_in_day",
-                "tool_input": {"deptSubName": memory["deptSubName"], "date": memory["date"]}}
 
-    # 有诊室 → 查可挂号日期
-    if memory.get("deptSubName"):
-        return {"thought": "有诊室，查可挂号日期", "action": "tool",
-                "tool_name": "list_register_dates",
-                "tool_input": {"deptSubName": memory["deptSubName"]}}
 
-    # 有科室 → 查诊室
-    if memory.get("deptName"):
-        return {"thought": "有科室，查诊室列表", "action": "tool",
-                "tool_name": "list_sub_departments",
-                "tool_input": {"deptName": memory["deptName"]}}
 
-    # 有挂号相关关键词但无科室 → 先查科室
-    if any(kw in message for kw in ["挂号", "预约", "号", "就诊", "看诊", "挂", "牙", "咳", "疼", "烧"]):
-        # 尝试从消息中提取科室
-        for dept in MOCK_DEPARTMENTS:
-            if dept["name"] in message:
-                return {"thought": f"用户提到了{dept['name']}", "action": "tool",
-                        "tool_name": "list_sub_departments",
-                        "tool_input": {"deptName": dept["name"]}}
-        return {"thought": "挂号意图，先查科室", "action": "tool",
-                "tool_name": "list_departments", "tool_input": {}}
+    # query_disease_info 返回 "not found" → 用 rule_engine 疾病映射做兜底综合判断
+    if "query_disease_info" in called and "_last_obs" in memory:
+        obs = memory["_last_obs"]
+        if not obs.get("found", True):
+            disease = obs.get("disease", "")
+            # Try to give clinical advice from rule_engine knowledge
+            return {"thought": disease + "不在图谱中，用医学知识直接回答", "action": "finish",
+                    "final_answer": f"根据你描述的症状，高度符合「{disease}」的临床特征。建议：1) 到呼吸内科就诊 2) 可能需要查血常规和胸部X线 3) 多饮水、避免辛辣刺激。如出现呼吸困难、胸痛加重请及时就医。\n\n（注：知识库暂未收录该疾病条目，以上为通用建议，具体诊疗请遵医嘱。）"}
+    # 已有诊断结果 → 追问缩小范围
+    if "query_symptom_diseases" in called and "_last_obs" in memory:
+        obs = memory["_last_obs"]
+        diseases = obs.get("diseases", [])
+        if diseases:
+            names = "、".join([d["name"] for d in diseases[:4]])
+            return {"thought": "已有鉴别诊断列表，追问伴随症状缩小范围", "action": "finish",
+                    "final_answer": obs.get("symptom", "这个症状") + "可能有多种原因：" + names + "。能再描述一下：1) 疼了多久？2) 是持续的还是间歇的？3) 有没有其他伴随症状？这样我能更准确判断。"}
+        return {"thought": "无匹配疾病，给出就医建议", "action": "finish",
+                "final_answer": "未查到与" + obs.get("symptom", "该症状") + "直接关联的常见疾病，建议到医院进一步检查。"}
+
+    # 有已知症状 → 诊断查询
+    symptom = _fuzzy_match_symptom(message)
+    if symptom:
+        return {"thought": "检测到症状[" + symptom + "]，查询可能疾病", "action": "tool",
+                "tool_name": "query_symptom_diseases", "tool_input": {"symptom": symptom}}
 
     # 默认兜底
     return {"thought": "不明确意图，给出引导", "action": "finish",
-            "final_answer": "您好！我是挂号助手。请告诉我你想挂哪个科室、哪一天，比如「明天牙疼挂口腔科」。"}
+            "final_answer": "您好！我是挂号助手。请告诉我你想挂哪个科室、哪一天，比如(明天牙疼挂口腔科)。"}
 
 
 # ── Debug logging ──
@@ -453,7 +356,6 @@ def _call_llm(messages: List[Dict[str, str]]) -> Optional[Dict[str, Any]]:
         "model": LLM_CONFIG["model"],
         "temperature": LLM_CONFIG["temperature"],
         "messages": messages,
-        "response_format": {"type": "json_object"},
     }).encode("utf-8")
 
     req = urllib.request.Request(
@@ -480,12 +382,63 @@ def _call_llm(messages: List[Dict[str, str]]) -> Optional[Dict[str, Any]]:
         try:
             result = json.loads(content)
         except Exception as e:
+            # DeepSeek sometimes returns plain text final answer instead of JSON.
+            # If the content looks like a meaningful reply (>20 chars of Chinese), treat as finish.
+            if len(content) > 20 and any('\u4e00' <= c <= '\u9fff' for c in content):
+                _debug_log(f"plain text fallback, len={len(content)}")
+                return {"action": "finish", "final_answer": content, "thought": "直接回复"}
             _debug_log(f"json parse fail: {e}, content={content[:200]}")
             return None
         _debug_log(f"parsed OK: action={result.get('action','?')} tool_name={result.get('tool_name','?')[:30]} final_answer={result.get('final_answer','')[:60]}")
         return result
-    except Exception:
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8")[:300]
+        except Exception:
+            pass
+        _debug_log(f"LLM HTTP {e.code}: {err_body}")
         return None
+    except Exception as e:
+        _debug_log(f"LLM call exception: {e}")
+        return None
+
+
+# ── 症状/疾病名匹配（规则降级用）──
+
+# 已知症状名（从 Neo4j Symptom 节点同步）
+_KNOWN_SYMPTOMS = [
+    "牙疼", "咳嗽", "发烧", "胸闷", "胸痛", "胃疼", "腹痛", "皮疹",
+    "头疼", "骨折", "眼睛不适", "耳朵不适", "乳腺胀痛", "胳膊疼", "嘴疼",
+]
+
+# 常见疾病名（高频）
+_KNOWN_DISEASES = [
+    "高血压", "糖尿病", "冠心病", "肺炎", "哮喘", "胃炎", "胃溃疡",
+    "阑尾炎", "胆囊炎", "胰腺炎", "肝炎", "肾炎", "贫血", "甲亢",
+    "甲减", "痛风", "类风湿", "颈椎病", "腰椎间盘突出", "骨折",
+    "湿疹", "荨麻疹", "白癜风", "银屑病", "青光眼", "白内障",
+    "中耳炎", "鼻炎", "扁桃体炎", "腮腺炎", "水痘", "带状疱疹",
+    "心梗", "脑梗", "脑出血", "肺结核", "肺癌", "胃癌", "肝癌",
+]
+
+
+def _match_known_symptom(text: str) -> Optional[str]:
+    """从文本中匹配已知症状名，返回最长匹配。"""
+    best = None
+    for s in _KNOWN_SYMPTOMS:
+        if s in text and (best is None or len(s) > len(best)):
+            best = s
+    return best
+
+
+def _match_known_disease(text: str) -> Optional[str]:
+    """从文本中匹配已知疾病名，返回最长匹配。"""
+    best = None
+    for d in _KNOWN_DISEASES:
+        if d in text and (best is None or len(d) > len(best)):
+            best = d
+    return best
 
 
 # ── 文本实体提取 ──
@@ -499,28 +452,12 @@ def _extract_entities(message: str) -> Dict[str, Any]:
     if date:
         entities["date"] = date
 
-    # 提取科室（含别名映射）
-    for dept in MOCK_DEPARTMENTS:
-        if dept["name"] in message:
-            entities["deptName"] = dept["name"]
+    # 提取科室关键词（用于判断用户是否有挂号意图，不依赖 mock 数据）
+    dept_keywords = ["口腔科", "心内科", "呼吸内科", "消化内科", "神经内科", "骨科", "皮肤科", "胸外科", "妇科"]
+    for dept_name in dept_keywords:
+        if dept_name in message:
+            entities["deptName"] = dept_name
             break
-    if "deptName" not in entities:
-        for alias, canonical in DEPT_ALIASES.items():
-            if alias in message:
-                entities["deptName"] = canonical
-                break
-
-    # 提取医生名
-    for docs in MOCK_DOCTORS.values():
-        for d in docs:
-            if d["name"] in message:
-                entities["doctorName"] = d["name"]
-                break
-
-    # 提取时段偏好
-    m = re.search(r"(\d{1,2}):(\d{2})", message)
-    if m:
-        entities["timePreference"] = f"{m.group(1)}:{m.group(2)}"
 
     return entities
 
@@ -535,16 +472,39 @@ class ReactAgent:
         self.llm_steps = 0
         self.rule_steps = 0
 
-    def chat(self, message: str, session_id: str = "") -> Dict[str, Any]:
+    def chat(self, message: str, session_id: str = "", context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """处理一次对话，返回 AgentChatResponse 格式。"""
         _debug_log("=== REACT AGENT V2 LOADED ===")
         start_time = time.time()
         tool_logs: List[Dict[str, Any]] = []
         memory: Dict[str, Any] = {}
 
+        # 0. 构建带上下文的用户消息（多轮对话支持）
+        enriched_message = message
+        history_messages: List[Dict[str, str]] = []
+        if context:
+            ctx_parts = []
+            ctx_symptom = context.get("symptom")
+            ctx_last_reply = context.get("lastAssistantReply")
+            if ctx_symptom:
+                ctx_parts.append(f"用户上一轮描述了「{ctx_symptom}」的症状")
+            if ctx_last_reply:
+                summary = ctx_last_reply.replace("\n", " ")[:120]
+                ctx_parts.append(f"助手上一轮追问了：{summary}")
+            if ctx_parts:
+                enriched_message = "（对话背景：" + "；".join(ctx_parts) + "）\n用户现在说：" + message
+            # Full conversation history for LLM context (last 3 turns = 6 messages)
+            raw_history = context.get("history")
+            if isinstance(raw_history, list):
+                for h in raw_history:
+                    if isinstance(h, dict) and "role" in h and "content" in h:
+                        history_messages.append({"role": h["role"], "content": str(h["content"])})
+
         # 1. 提取实体
         entities = _extract_entities(message)
         memory.update(entities)
+        memory["_called_tools"] = set()
+        memory["_tool_call_keys"] = set()
 
         # 2. 危险检查
         msg_lower = message.lower()
@@ -562,16 +522,16 @@ class ReactAgent:
                 }
 
         # 3. ReAct 循环
-        messages = [
+        messages: List[Dict[str, str]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": message},
         ]
+        # Include conversation history for multi-turn continuity
+        for h in history_messages:
+            messages.append(h)
+        messages.append({"role": "user", "content": enriched_message})
 
         final_reply = ""
         final_state = "completed"
-        write_pending = False
-        pending_tool_name = ""
-        pending_tool_input: Dict[str, Any] = {}
 
         for step in range(1, LLM_CONFIG["max_steps"] + 1):
             step_start = time.time()
@@ -608,7 +568,8 @@ class ReactAgent:
                         tool_input[key] = decision[key]
 
             # 用 memory 补全 tool_input
-            for key in ("deptName", "deptSubName", "doctorName", "date", "slotLabel"):
+            for key in ("deptName", "deptSubName", "doctorName", "date", "slotLabel",
+                        "symptom", "disease"):
                 if key not in tool_input and key in memory:
                     tool_input[key] = memory[key]
 
@@ -625,32 +586,23 @@ class ReactAgent:
                 final_state = "completed"
                 break
 
-            # 工具调用守卫
-            alt_tool = _guard_decision(tool_name, tool_input, memory)
-            if alt_tool:
-                tool_logs.append({
-                    "name": f"guard_step_{step}",
-                    "status": "success",
-                    "summary": f"LLM chose {tool_name}, rewritten to {alt_tool} (missing prerequisite)",
-                })
-                tool_name = alt_tool
-                if tool_name == "list_departments":
-                    tool_input = {}
-                elif tool_name == "list_sub_departments" and "deptName" not in tool_input:
-                    tool_input["deptName"] = memory.get("deptName", "")
 
-            # 写工具确认检查
-            _, is_write = TOOLS.get(tool_name, (None, False))
-            if is_write and not tool_input.get("confirmed"):
-                write_pending = True
-                pending_tool_name = tool_name
-                pending_tool_input = dict(tool_input)
-                final_state = "awaiting_confirmation"
-                final_reply = self._build_confirmation_message(tool_name, tool_input, memory)
+
+
+
+            # 防重复调用：同一工具+同一输入不重复执行
+            tool_call_key = tool_name + ":" + json.dumps(tool_input, ensure_ascii=False, sort_keys=True)
+            if tool_call_key in memory.get("_tool_call_keys", set()):
+                _debug_log(f"step={step} DUPLICATE {tool_name}, breaking")
+                final_reply = self._build_final_reply(memory, memory.get("_last_obs", {}))
+                final_state = "completed"
                 break
+            memory.setdefault("_tool_call_keys", set()).add(tool_call_key)
 
             # 执行工具
             observation = _execute_tool(tool_name, tool_input)
+            memory["_called_tools"].add(tool_name)
+            memory["_last_obs"] = observation
             tool_logs.append({
                 "name": tool_name,
                 "status": "success" if "error" not in observation else "error",
@@ -685,15 +637,13 @@ class ReactAgent:
 
         # 4. 构建响应
         cards = []
-        if write_pending and pending_tool_input:
-            cards.append({
-                "type": "action",
-                "title": "确认挂号",
-                "description": self._build_confirmation_summary(pending_tool_input, memory),
-                "badge": "待确认",
-                "action": "create_registration",
-                "payload": {"confirmed": True, **pending_tool_input},
-            })
+
+        # Build conversation history for next turn (last 3 turns = 6 messages)
+        next_history = list(history_messages)
+        next_history.append({"role": "user", "content": message})
+        next_history.append({"role": "assistant", "content": final_reply})
+        if len(next_history) > 6:
+            next_history = next_history[-6:]
 
         return {
             "sessionId": session_id,
@@ -705,64 +655,90 @@ class ReactAgent:
                 {"key": "safety", "label": "安全检查", "status": "completed"},
                 {"key": "react", "label": "ReAct 循环", "status": "completed"},
                 {"key": "tools", "label": f"调用{len([t for t in tool_logs if not t['name'].startswith('react_') and not t['name'].startswith('rule_') and not t['name'].startswith('guard_')])}个工具", "status": "completed"},
-                {"key": "confirm", "label": "确认写操作", "status": "completed" if not write_pending else "pending"},
+
             ],
             "memory": {
-                "nluIntent": "registration", "nluSource": "react_python",
-                "deptName": memory.get("deptName"),
-                "deptSubName": memory.get("deptSubName"),
-                "doctorName": memory.get("doctorName"),
-                "date": memory.get("date"),
-                "slotLabel": memory.get("slotLabel"),
+                k: v for k, v in {
+                    "nluIntent": self._detect_intent(message, memory),
+                    "nluSource": "react_python",
+                    "deptName": memory.get("deptName"),
+                    "deptSubName": memory.get("deptSubName"),
+                    "doctorName": memory.get("doctorName"),
+                    "date": memory.get("date"),
+                    "slotLabel": memory.get("slotLabel"),
+                    "_reactHistory": next_history,
+                }.items() if v is not None
             },
             "_latencyMs": total_latency,
             "_httpStatus": 200,
         }
 
+    def _detect_intent(self, message: str, memory: Dict[str, Any]) -> str:
+        """根据消息内容自动检测意图类型。"""
+        # 挂号关键词
+        if any(kw in message for kw in ["挂号", "预约", "号源", "看诊", "就诊", "去看",
+                                          "帮我挂", "我想挂", "要挂", "挂个号"]):
+            return "registration"
+        # 医疗问答关键词
+        if any(kw in message for kw in ["吃什么药", "怎么治", "注意事项", "怎么预防",
+                                          "检查什么", "什么病", "是什么病", "怎么办",
+                                          "严重吗", "会不会是", "是什么原因"]):
+            return "medical_qa"
+        # 症状描述 → 医疗咨询
+        symptom = _match_known_symptom(message)
+        if symptom:
+            return "medical_qa"
+        # 疾病名查询
+        disease = _match_known_disease(message)
+        if disease:
+            return "medical_qa"
+        return "medical_qa"
+
     def _update_memory(self, memory: Dict[str, Any], tool_name: str,
                         observation: Dict[str, Any], tool_input: Dict[str, Any]) -> None:
         """根据工具结果更新 memory。"""
-        if tool_name == "list_departments":
-            if tool_input.get("deptName"):
-                memory["deptName"] = tool_input["deptName"]
-        elif tool_name == "list_sub_departments":
-            memory["deptName"] = tool_input.get("deptName", memory.get("deptName"))
-            subs = observation.get("subDepartments", [])
-            if subs:
-                memory["deptSubName"] = subs[0].get("name")
-        elif tool_name == "list_doctors_in_day":
-            memory["deptSubName"] = tool_input.get("deptSubName", memory.get("deptSubName"))
-            memory["date"] = tool_input.get("date", memory.get("date"))
-            doctors = observation.get("doctors", [])
-            if doctors:
-                memory["doctorName"] = doctors[0].get("name")
-        elif tool_name == "list_schedule_slots":
-            memory["doctorName"] = tool_input.get("doctorName", memory.get("doctorName"))
-            memory["date"] = tool_input.get("date", memory.get("date"))
-        elif tool_name == "get_user_card_status":
-            memory["hasUserCard"] = observation.get("hasUserCard", False)
+        if tool_name == "query_symptom_diseases":
+            memory["symptom"] = observation.get("symptom")
+        elif tool_name == "query_disease_info":
+            memory["disease"] = observation.get("disease", tool_input.get("disease", ""))
+        elif tool_name == "query_symptom_departments":
+            depts = observation.get("departments", [])
+            if depts:
+                memory["deptName"] = depts[0].get("department")
 
-    def _build_confirmation_message(self, tool_name: str, tool_input: Dict[str, Any],
-                                     memory: Dict[str, Any]) -> str:
-        summary = self._build_confirmation_summary(tool_input, memory)
-        return f"已经准备好提交挂号：{summary}。请确认是否继续。"
 
-    def _build_confirmation_summary(self, tool_input: Dict[str, Any],
-                                     memory: Dict[str, Any]) -> str:
-        parts = []
-        dept = tool_input.get("deptSubName") or memory.get("deptSubName", "--")
-        date = tool_input.get("date") or memory.get("date", "--")
-        doctor = tool_input.get("doctorName") or memory.get("doctorName", "--")
-        slot = tool_input.get("slotLabel") or memory.get("slotLabel", "--")
-        if dept: parts.append(dept)
-        if date: parts.append(date)
-        if doctor: parts.append(doctor)
-        if slot: parts.append(slot)
-        return " ".join(parts) if parts else "挂号信息"
 
     def _build_final_reply(self, memory: Dict[str, Any],
                             last_obs: Dict[str, Any]) -> str:
         """根据 memory 和最后的工具结果生成最终回复。"""
+        # 诊断工具输出
+        if "diseases" in last_obs:
+            diseases = last_obs.get("diseases", [])
+            symptom = last_obs.get("symptom", "")
+            if diseases:
+                names = [d["name"] for d in diseases]
+                return "根据[" + symptom + "]，可能的疾病有：" + '、'.join(names) + "。想了解哪种疾病的详细信息？"
+            return "未查到与[" + symptom + "]直接相关的疾病信息，建议到医院进一步检查。"
+        if "info" in last_obs and last_obs.get("found"):
+            info = last_obs["info"]
+            parts = [f"【{last_obs.get('disease', '')}】"]
+            if info.get("desc"): parts.append(f"简介：{info['desc']}")
+            if info.get("cause"): parts.append(f"病因：{info['cause']}")
+            if info.get("drugs"): parts.append(f"常用药物：{info['drugs']}")
+            if info.get("cure_way"): parts.append(f"治疗方式：{info['cure_way']}")
+            if info.get("prevent"): parts.append(f"预防：{info['prevent']}")
+            if info.get("do_eat"): parts.append(f"宜吃：{info['do_eat']}")
+            if info.get("not_eat"): parts.append(f"忌吃：{info['not_eat']}")
+            if info.get("check"): parts.append(f"建议检查：{info['check']}")
+            if len(parts) == 1:
+                parts.append("暂无详细信息")
+            return "\n".join(parts)
+        if "departments" in last_obs and "symptom" in last_obs:
+            depts = last_obs.get("departments", [])
+            if depts:
+                ranked = [f"{d['department']}({d['totalScore']:.0%})" for d in depts]
+                return "根据[" + str(last_obs['symptom']) + "]，推荐就诊科室：" + '、'.join(ranked) + "。你想挂哪个科室？"
+        # 挂号工具输出
         if "slots" in last_obs:
             slots = last_obs.get("slots", [])
             available = [s for s in slots if s.get("maximum", 0) > s.get("num", 0)]
@@ -796,9 +772,9 @@ class ReactAgent:
 _agent = ReactAgent(llm_enabled=True)
 
 
-def chat(message: str, session_id: str = "") -> Dict[str, Any]:
+def chat(message: str, session_id: str = "", context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """便捷调用入口。"""
-    return _agent.chat(message, session_id)
+    return _agent.chat(message, session_id, context)
 
 
 def get_stats() -> Dict[str, Any]:

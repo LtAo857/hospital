@@ -109,6 +109,10 @@ agent:
     model-parser-min-confidence: 0.75
     circuit-breaker-failure-threshold: 2
     circuit-breaker-cooldown-millis: 30000
+    react-client:
+      enabled: true
+      endpoint: http://127.0.0.1:8002/react-agent/chat
+      timeout-millis: 60000
   react:
     enabled: true
     session-ttl-minutes: 30
