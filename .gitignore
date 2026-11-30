@@ -1,0 +1,30 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Java / Maven
+target/
+hs_err_pid*.log
+*.log
+
+# Node / Frontend / UniApp
+node_modules/
+dist/
+unpackage/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local assistant settings & secrets
+**/.claude/settings.local.json
+.env
+.env.local
+*.p12
