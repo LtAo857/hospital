@@ -165,6 +165,10 @@ def _call_dashscope(messages: List[Dict[str, str]]) -> Optional[str]:
     import urllib.request
     import urllib.error
 
+    api_key = os.getenv("DASHSCOPE_API_KEY", "")
+    if not api_key:
+        return None
+
     body = json.dumps({
         "model": "qwen-plus",
         "temperature": 0.1,
@@ -176,7 +180,7 @@ def _call_dashscope(messages: List[Dict[str, str]]) -> Optional[str]:
         "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
         data=body,
         headers={
-            "Authorization": "Bearer REDACTED",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         },
     )

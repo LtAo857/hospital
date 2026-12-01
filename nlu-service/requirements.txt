@@ -3,4 +3,5 @@ uvicorn[standard]==0.34.0
 pydantic==2.10.4
 jieba==0.42.1
 neo4j>=5.0.0
+pyahocorasick>=2.0.0
 

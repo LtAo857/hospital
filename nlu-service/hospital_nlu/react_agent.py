@@ -22,6 +22,7 @@ Python ReAct Agent — 真正的 LLM 自主决策挂号助手。
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import urllib.request
@@ -64,9 +65,9 @@ DANGEROUS_KEYWORDS = [
 # ── LLM 配置 ──
 
 LLM_CONFIG = {
-    "base_url": "https://api.deepseek.com/v1/chat/completions",
-    "api_key": "REDACTED",
-    "model": "deepseek-chat",
+    "base_url": os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1/chat/completions"),
+    "api_key": os.getenv("DEEPSEEK_API_KEY", ""),
+    "model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
     "temperature": 0.1,
     "timeout": 15,
     "max_steps": 6,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -27,9 +28,9 @@ class IntentSlotParser:
         )
         self.symptom_department_map: Dict[str, str] = self.model.get("symptomDepartmentMap", {})
         self.llm_enabled = True
-        self.llm_api_key = "REDACTED"
-        self.llm_base_url = "https://api.deepseek.com/v1/chat/completions"
-        self.llm_model = "deepseek-chat"
+        self.llm_api_key = os.getenv("DEEPSEEK_API_KEY", "")
+        self.llm_base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1/chat/completions")
+        self.llm_model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
         self.llm_timeout = 15
         self.llm_min_confidence = 0.7
         self.neo4j = Neo4jManager()

@@ -1,7 +1,7 @@
 # CLAUDE.md
 
 ## 仓库范围
-本仓库同时保留了 HBase 版与 MySQL 版实现。日常开发、排错和功能说明优先关注 MySQL 链路：
+本仓库仅保留 MySQL 版实现（已移除旧版 HBase 代码）。日常开发、排错和功能说明主要围绕以下 4 个目录：
 - `hospital-api-mysql`
 - `patient-wx-api-mysql`
 - `hospital-vue`
@@ -84,7 +84,7 @@
 - 关键编排器：`patient-wx-api-mysql/src/main/java/com/example/hospital/patient/wx/api/agent/multi/service/MultiAgentCoordinatorService.java`
 - 关键 Worker 目录：`patient-wx-api-mysql/src/main/java/com/example/hospital/patient/wx/api/agent/multi/worker/`
 - 审计与巡检：`patient-wx-api-mysql/src/main/java/com/example/hospital/patient/wx/api/agent/multi/service/MultiAgentRegistrationAuditService.java`、`patient-wx-api-mysql/src/main/java/com/example/hospital/patient/wx/api/job/MultiAgentRegistrationRepairJob.java`
-- SQL 升级脚本：`sql/patient_wx_multi_agent_registration_upgrade.sql`
+- 数据库脚本：`sql/hospital_mysql.sql`（已包含 `multi_agent_registration_audit` 表）
 
 #### 当前多 Agent 分工
 - `MultiAgentCoordinatorService`：负责统一编排、维护 session memory、决定下一跳 stage、组装前端步骤/流程/卡片/错误态。现已合并原 TriageAgentWorker 的 NLU+路由职责：直接调用 `ModelIntentParser` 做意图识别与槽位提取，按意图路由（挂号→流水线 / 高危→阻断 / 查询→卡片 / NLU 不可用→兜底提示）。Worker 执行前做 payload 规范化与确认态预校验。

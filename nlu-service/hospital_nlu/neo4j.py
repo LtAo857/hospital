@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+import os
 import time
 from typing import Any, Dict, List, Optional
 
 
 class Neo4jManager:
-    def __init__(self, uri: str = "bolt://127.0.0.1:7687", user: str = "neo4j",
-                 password: str = "", enabled: bool = True):
-        self.uri = uri
-        self.user = user
-        self.password = password
+    def __init__(self, uri: Optional[str] = None, user: Optional[str] = None,
+                 password: Optional[str] = None, enabled: bool = True):
+        self.uri = uri or os.getenv("NEO4J_URI", "bolt://127.0.0.1:7687")
+        self.user = user or os.getenv("NEO4J_USER", "neo4j")
+        self.password = password or os.getenv("NEO4J_PASSWORD", "")
         self.enabled = enabled
         self._driver = None
         self._available = True

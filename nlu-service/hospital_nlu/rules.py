@@ -3,7 +3,10 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional, Set
 
-import ahocorasick
+try:
+    import ahocorasick
+except ImportError:
+    ahocorasick = None
 
 from . import constants
 
@@ -20,10 +23,13 @@ for _kw_list in [
 ]:
     _KEYWORD_SET.update(_kw_list)
 
-_AHO = ahocorasick.Automaton()
-for _kw in _KEYWORD_SET:
-    _AHO.add_word(_kw, _kw)
-_AHO.make_automaton()
+if ahocorasick is not None:
+    _AHO = ahocorasick.Automaton()
+    for _kw in _KEYWORD_SET:
+        _AHO.add_word(_kw, _kw)
+    _AHO.make_automaton()
+else:
+    _AHO = None
 
 
 def _has_text(value: Any) -> bool:
@@ -35,9 +41,11 @@ def _normalize(text: str) -> str:
 
 
 def _matches(text: str) -> Set[str]:
-    """Return all matched keywords in text via Aho-Corasick (O(n))."""
+    """Return all matched keywords in text via Aho-Corasick (O(n)), with substring fallback."""
     if not text:
         return set()
+    if _AHO is None:
+        return {kw for kw in _KEYWORD_SET if kw in text}
     return {match[1] for match in _AHO.iter(text)}
 
 

@@ -13,8 +13,11 @@ hospital
 ├── patient-wx-api-mysql        # 小程序后端（Spring Boot）
 ├── patient-wx                  # 患者端小程序（UniApp）
 ├── nlu-service                 # NLU 推理服务（Python）
-├── sql                         # 数据库 SQL
-└── docs                        # 文档
+├── static-assets               # 静态图片与语音资源
+├── sql                         # 数据库 SQL 与表结构文档
+├── docs                        # 部署与设计文档
+├── docker-compose.yml          # MySQL / Redis / Neo4j 一键编排
+└── .env.example                # 环境变量配置模板
 ```
 
 ---
@@ -225,6 +228,11 @@ agent:
 ## 启动
 
 ```
+# 0. 准备环境变量与基础服务（MySQL / Redis / Neo4j）
+cp .env.example .env
+# 编辑 .env 填入 API Key 与小程序/腾讯云密钥后导出环境变量
+docker compose up -d
+
 # 1. NLU 意图解析（必须，端口 8001）
 cd nlu-service
 python server_stdlib.py --port 8001

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import time
 import urllib.request
 from typing import Any, Dict, List, Optional
@@ -19,18 +20,18 @@ from typing import Any, Dict, List, Optional
 # ── VL 配置 ──
 
 VL_CONFIG = {
-    "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-    "api_key": "REDACTED",
-    "model": "qwen-vl-plus",
+    "base_url": os.getenv("DASHSCOPE_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"),
+    "api_key": os.getenv("DASHSCOPE_API_KEY", ""),
+    "model": os.getenv("DASHSCOPE_VL_MODEL", "qwen-vl-plus"),
     "temperature": 0.1,
     "timeout": 30,
 }
 
 # 临床推理 LLM 配置（DeepSeek，纯文本）
 LLM_CONFIG = {
-    "base_url": "https://api.deepseek.com/v1/chat/completions",
-    "api_key": "REDACTED",
-    "model": "deepseek-chat",
+    "base_url": os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1/chat/completions"),
+    "api_key": os.getenv("DEEPSEEK_API_KEY", ""),
+    "model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
     "temperature": 0.1,
     "timeout": 15,
 }
@@ -146,6 +147,8 @@ def analyze_report(image_base64: str) -> Dict[str, Any]:
 
 def _call_vl_extract(image_base64: str) -> Optional[Dict[str, Any]]:
     """调用 qwen-vl-plus 提取检验指标。"""
+    if not VL_CONFIG.get("api_key"):
+        return None
     # Strip data URL prefix if present
     if image_base64.startswith("data:"):
         image_base64 = image_base64.split(",", 1)[1]
@@ -272,6 +275,8 @@ _LLM_INTERPRET_PROMPT = """你是临床检验解读助手。根据以下异常�
 
 def _llm_clinical_reasoning(abnormal_indicators: List[Dict], combo_insight: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """调用 qwen-plus（文本模型）做临床推理，返回 conditions + departments。"""
+    if not LLM_CONFIG.get("api_key"):
+        return None
     indicator_lines = []
     for ind in abnormal_indicators:
         d = ind.get("direction", "")
@@ -415,17 +420,17 @@ def _analyze_abnormal_pattern(abnormal_indicators: List[Dict]) -> Optional[str]:
         if s not in dir_lookup:
             dir_lookup[s] = d
 
+    items_all = items_exact | items_stripped
+
     for pattern_items, dir_spec, insight in COMBO_RULES:
-        # Try exact names first, then stripped
-        for item_set in (items_exact, items_stripped):
-            if not set(pattern_items).issubset(item_set):
-                continue
-            if isinstance(dir_spec, dict):
-                # Per-item direction map
-                if all(dir_lookup.get(item) == expected for item, expected in dir_spec.items()):
-                    return insight
-            else:
-                # Uniform direction
-                if all(dir_lookup.get(item) == dir_spec for item in pattern_items):
-                    return insight
+        if not set(pattern_items).issubset(items_all):
+            continue
+        if isinstance(dir_spec, dict):
+            # Per-item direction map
+            if all(dir_lookup.get(item) == expected for item, expected in dir_spec.items()):
+                return insight
+        else:
+            # Uniform direction
+            if all(dir_lookup.get(item) == dir_spec for item in pattern_items):
+                return insight
     return None

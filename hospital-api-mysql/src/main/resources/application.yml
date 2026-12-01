@@ -16,6 +16,7 @@ spring:
       url: jdbc:mysql://localhost:3306/hospital_mysql?serverTimezone=Asia/Shanghai&useUnicode=true&characterEncoding=utf-8&zeroDateTimeBehavior=convertToNull&useSSL=false&allowPublicKeyRetrieval=true
       username: root
       password: ${MYSQL_PASSWORD}
+
   servlet:
     multipart:
       enabled: true
@@ -61,17 +62,17 @@ sa-token:
 
 tencent:
   cloud:
-    appId: 1308222269
-    secretId: REDACTED
-    secretKey: REDACTED
+    appId: ${TENCENT_CLOUD_APP_ID:0}
+    secretId: ${TENCENT_CLOUD_SECRET_ID:}
+    secretKey: ${TENCENT_CLOUD_SECRET_KEY:}
     face:
       groupName: hospital
       region: ap-beijing
   trtc:
-    appId: 1600018532
-    secretKey: REDACTED
+    appId: ${TENCENT_TRTC_APP_ID:0}
+    secretKey: ${TENCENT_TRTC_SECRET_KEY:}
     expire: 86400
 storage:
   local:
-    root-path: D:/hospital-storage
+    root-path: ${HOSPITAL_STORAGE_PATH:./storage}
 
