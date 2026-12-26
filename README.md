@@ -2,7 +2,9 @@
 
 患者端微信小程序 + Java 后端 + Python NLU 的智能医疗系统。Java Coordinator 统一路由入口，按场景分流至 4 条链路。
 
-qq交流群：1081725203
+[快速启动](#快速启动) · [页面预览](#页面预览) · [文档索引](#文档索引) · QQ 交流群 1081725203
+
+> 本项目用于开发和演示。请使用虚构或脱敏数据，避免将真实患者信息写入日志或发送至外部模型。AI 输出仅供参考。
 
 ## 页面预览
 
@@ -14,7 +16,7 @@ qq交流群：1081725203
 |:---:|:---:|:---:|
 | ![助手询问就诊日期，提供今天和明天两个选项](docs/images/preview/01-chat.png) | ![号源查询完成，展示口腔科两个可预约时段](docs/images/preview/02-slots.png) | ![挂号条件校验完成，等待患者确认提交](docs/images/preview/03-confirm.png) |
 
-以上三张图使用 `ae799e3` 版本的 Vue 组件和模拟接口数据在浏览器中渲染，展示流程截至提交前的确认环节。
+以上三张图使用 `07f4761` 版本的 Vue 组件和模拟接口数据在浏览器中渲染，展示流程截至提交前的确认环节。
 
 ### 患者端与医院管理后台
 
@@ -67,7 +69,7 @@ hospital
      ┌─────────────┼─────────────┐
      │             │             │
      ▼             ▼             ▼
-  路径①②③       路径②         路径④
+  路径①③       路径②         路径④
   NLU+Worker    ReAct         报告识别
   (8001→Java)   (8002)        (8002)
 ```
@@ -89,13 +91,13 @@ hospital
 用户输入 "胸疼，女生，明天挂号"
   │
   ├─ ① 查 Neo4j 图谱：症状→科室（心内科/胸外科）
-  ├─ ② 调 LLM (qwen-plus)：出 intent + slots + confidence
+  ├─ ② 调 LLM (deepseek-chat)：出 intent + slots + confidence
   └─ ③ LLM 超时/低置信度 → 降级 rules.py 规则引擎
 ```
 
 **关键设计**：
 - Python 管理解（intent + slots），Java 管执行（查 MySQL + 挂号提交）
-- LLM confidence ≥ 0.75 直接用，否则自动降级规则引擎（10 个纯函数）
+- Python 接受置信度 ≥ 0.70 的模型结果，低于该值时使用规则。Java 的 model-parser-min-confidence 单独配置为 0.75。
 - 科室三级兜底：Neo4j 图谱 → 静态映射表 → 原文匹配
 - 症状模糊匹配：jieba 分词 + 同义词词典（13 个标准症状、80+ 口语变体）
 - 高危意图（删库/注入/批量修改）→ 黑名单 + LLM prompt 双重识别，直接阻断
@@ -105,7 +107,7 @@ hospital
 
 ## Worker 流水线（路径①③ — registration）
 
-**定位**：确定性挂号执行引擎。不是 Agent，是 LLM Chain — LLM 只做 NLU 前置，之后退场。
+挂号由 Java 按固定步骤执行，大模型负责前置意图识别。
 
 ```
 ScheduleAgentWorker (5 步顺序)
@@ -132,7 +134,7 @@ ExecutionAgentWorker
 
 ## ReAct Agent（路径② — medical_qa）
 
-**定位**：纯医学诊断引擎。LLM 全流程决策中枢，自主选择工具、观察结果、决定下一步。已移除全部挂号工具，仅保留 3 个 Neo4j 图谱查询工具。
+**定位**：医学咨询助手。LLM 全流程决策中枢，自主选择工具、观察结果、决定下一步。已移除全部挂号工具，仅保留 3 个 Neo4j 图谱查询工具。
 
 ```
 User: "咳嗽，黄痰"
@@ -207,14 +209,14 @@ Worker 是为**确定性挂号**设计的，以下场景能力不足：
 
 ```
 拍照上传 → VL 多模态提取 → 规则模式匹配 → LLM 临床推理 → 返回解读
-           (qwen-vl-plus)    (COMBO_RULES)   (qwen-plus)
+           (qwen-vl-plus)    (COMBO_RULES)   (deepseek-chat)
 ```
 
 4 步单向流水线：
-1. **VL 提取**（~1s）：qwen-vl-plus 看图提取检验指标（item/value/unit/refRange/abnormal）
-2. **规则匹配**（0ms）：8 条 COMBO_RULES 硬编码（白细胞↑+CRP↑→细菌感染，转氨酶↑→肝损伤等）
-3. **LLM 临床推理**（~8s）：输入异常指标 + 规则结果，LLM 输出可能的临床意义和建议科室
-4. **降级兜底**：LLM 不可用 → 规则科室（呼吸内科/感染科等），不返回错误
+1. **VL 提取**：qwen-vl-plus 看图提取检验指标（item/value/unit/refRange/abnormal）
+2. **规则匹配**：8 条 COMBO_RULES 硬编码（白细胞↑+CRP↑→细菌感染，转氨酶↑→肝损伤等）
+3. **LLM 临床推理**：输入异常指标 + 规则结果，LLM 输出可能的临床意义和建议科室
+4. **降级兜底**：图像提取失败时提示重拍。成功提取指标后，如推理服务不可用，尝试用规则推荐科室。
 
 ---
 
@@ -256,28 +258,80 @@ agent:
 
 ---
 
-## 启动
+## 快速启动
 
+从仓库根目录执行命令。仅验证意图规则时可直接运行下方离线测试，无需数据库和外部 API。
+
+### 1. 准备本地环境
+
+推荐 Python 3.10 或 3.11、JDK 8、Maven 和 Docker Compose。管理端前端还需要 Node.js 与 npm。以下命令适用于 Bash 或 Zsh。
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r nlu-service/requirements.txt
+cp -n .env.example .env
 ```
-# 0. 准备环境变量与基础服务（MySQL / Redis / Neo4j）
-cp .env.example .env
-# 编辑 .env 填入 API Key 与小程序/腾讯云密钥后导出环境变量
+
+编辑本地 `.env`，对含特殊字符的值使用单引号。请使用新凭据，勿复用旧版本中的密钥。只加载自己维护的配置文件。
+
+| 功能 | 配置 |
+|---|---|
+| 启动数据库 | 必填 `MYSQL_PASSWORD`、`NEO4J_PASSWORD`。首次启动前设置不同的强密码。 |
+| 意图识别、ReAct 和报告文本分析 | `DEEPSEEK_API_KEY`，默认模型为 `deepseek-chat`。不填时仍可运行离线规则测试。 |
+| 报告图片识别和 Java 模型调用 | `DASHSCOPE_API_KEY`，图片提取默认使用 `qwen-vl-plus`。 |
+| 微信登录、人脸核验、音视频 | 按需填写 `WECHAT_*`、`TENCENT_CLOUD_*`、`TENCENT_TRTC_*`。 |
+
+### 2. 启动基础服务
+
+```bash
+docker compose config --quiet
 docker compose up -d
+docker compose ps
+```
 
-# 1. NLU 意图解析（必须，端口 8001）
-cd nlu-service
-python server_stdlib.py --port 8001
+Compose 只启动 MySQL、Redis 和 Neo4j。MySQL 首次创建空数据卷时导入 [初始化脚本](sql/hospital_mysql.sql)。已有卷不会自动重置密码或重新导入数据。请在隔离的本地开发环境运行，勿将数据库端口开放到公网。
 
-# 2. ReAct 自主诊断（可选，不可用时自动降级，端口 8002）
-cd nlu-service
-python react_server.py --port 8002
+图谱需单独导入。在全新的本地 Neo4j 实例就绪后，先导入基础图谱，再按需导入疾病层。**疾病层脚本会先删除现有 Disease 节点及其关系**，勿直接用于已有业务数据的实例。
 
-# 3. Java 后端（端口 8095）
-cd patient-wx-api-mysql
-mvn spring-boot:run
+```bash
+docker compose exec -T neo4j sh -c 'export NEO4J_PASSWORD="${NEO4J_AUTH#*/}"; cypher-shell -u neo4j' < nlu-service/neo4j_init.cypher
+docker compose exec -T neo4j sh -c 'export NEO4J_PASSWORD="${NEO4J_AUTH#*/}"; cypher-shell -u neo4j' < nlu-service/neo4j_disease_layer.cypher
+```
 
-# 4. 小程序
-# HBuilderX 打开 patient-wx
+### 3. 启动应用
+
+Compose 会自动读取 `.env`。在每个运行 Python 或 Java 的新终端中，先从项目根目录执行以下命令导出变量。
+
+```bash
+set -a
+. ./.env
+set +a
+```
+
+每项服务占用一个终端。仅使用挂号助手时，先启动 NLU 和患者端后端，再打开小程序。
+
+| 服务 | 从仓库根目录运行 | 默认端口 |
+|---|---|---|
+| NLU | `.venv/bin/python nlu-service/server_stdlib.py` | 8001 |
+| ReAct 咨询与检验报告识别 | `.venv/bin/python nlu-service/react_server.py` | 8002 |
+| 患者端后端 | `mvn -f patient-wx-api-mysql/pom.xml spring-boot:run` | 8095 |
+| 管理端后端 | `mvn -f hospital-api-mysql/pom.xml spring-boot:run` | 8094 |
+| 管理端前端 | `cd hospital-vue && npm ci && npm run dev` | 3000 |
+
+用 HBuilderX 打开 `patient-wx`，配置微信小程序 AppID，运行到微信开发者工具。真机调试时，将 [main.js](patient-wx/main.js) 中的 `baseUrl` 改为设备可访问的地址，保留路径 `/patient-wx-api`。
+
+### 4. 验证运行状态
+
+```bash
+curl -fsS http://127.0.0.1:8001/health
+# 仅在启动 ReAct 服务后执行
+curl -fsS http://127.0.0.1:8002/health
+```
+
+两个服务正常时各自返回 `{"status":"ok"}`。健康检查只验证 HTTP 服务可用。离线规则测试可独立运行。
+
+```bash
+(cd nlu-service && python3 -m unittest discover -s tests -v)
 ```
 
 ---
@@ -286,14 +340,14 @@ mvn spring-boot:run
 
 | 文档 | 内容 |
 | --- | --- |
-| `CLAUDE.md` | 项目协作说明、子项目速览、Agent 导航 |
-| `docs/agent/multi-agent.md` | 多 Worker 设计与架构 |
-| `docs/agent/multi-agent-hardening.md` | 多 Worker 加固（事务、幂等、审计、补偿） |
-| `docs/agent/multi-agent-test-cases.md` | 多 Worker 测试用例 |
-| `docs/pressure-testing.md` | 压测方案与基线数据 |
-| `nlu-service/docs/fine-tune-plan.md` | Qwen + LoRA/QLoRA 微调方案 |
-| `nlu-service/docs/inference-acceleration.md` | vLLM / Ollama / 量化推理加速 |
-| `nlu-service/scripts/eval_compare.py` | 多 Worker vs ReAct 对比评测 |
-| `nlu-service/hospital_nlu/react_agent.py` | ReAct Agent 实现 |
-| `nlu-service/hospital_nlu/neo4j.py` | Neo4j 图谱管理器 |
-| `patient-wx-api-mysql/.../nlu/ReactAgentClient.java` | Java ReAct HTTP 客户端 |
+| [CLAUDE.md](CLAUDE.md) | 项目协作说明、子项目速览、Agent 导航 |
+| [multi-agent.md](docs/agent/multi-agent.md) | 多 Worker 设计与架构 |
+| [multi-agent-hardening.md](docs/agent/multi-agent-hardening.md) | 多 Worker 加固（事务、幂等、审计、补偿） |
+| [multi-agent-test-cases.md](docs/agent/multi-agent-test-cases.md) | 多 Worker 测试用例 |
+| [pressure-testing.md](docs/pressure-testing.md) | 压测方案与基线数据 |
+| [fine-tune-plan.md](nlu-service/docs/fine-tune-plan.md) | Qwen + LoRA/QLoRA 微调方案 |
+| [inference-acceleration.md](nlu-service/docs/inference-acceleration.md) | vLLM / Ollama / 量化推理加速 |
+| [eval_compare.py](nlu-service/scripts/eval_compare.py) | 多 Worker vs ReAct 对比评测 |
+| [react_agent.py](nlu-service/hospital_nlu/react_agent.py) | ReAct Agent 实现 |
+| [neo4j.py](nlu-service/hospital_nlu/neo4j.py) | Neo4j 图谱管理器 |
+| [ReactAgentClient.java](patient-wx-api-mysql/src/main/java/com/example/hospital/patient/wx/api/agent/multi/nlu/ReactAgentClient.java) | Java ReAct HTTP 客户端 |

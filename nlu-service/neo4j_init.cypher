@@ -1,6 +1,6 @@
 // ============================================================
 // 医院挂号知识图谱 — Neo4j 初始化脚本
-// 执行方式：cypher-shell -u neo4j -p REDACTED -f neo4j_init.cypher
+// 执行方式：cypher-shell -u neo4j -f neo4j_init.cypher
 // 或者在 Neo4j Browser 中逐段执行
 // ============================================================
 

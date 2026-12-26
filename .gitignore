@@ -28,3 +28,12 @@ venv/
 .env
 .env.local
 *.p12
+
+# Local credentials and certificates
+.env.*
+!.env.example
+*.pfx
+*.key
+*.jks
+*.keystore
+*.pem

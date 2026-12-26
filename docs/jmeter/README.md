@@ -84,7 +84,7 @@ cd docs/jmeter
 ## 测试账号
 
 ### MIS 登录
-- username: `admin` / password: `REDACTED`（需数据库 `mis_user` 表中存在）
+- 测试用户 `admin` 需存在于 `mis_user` 表。在仓库外的本地 JMeter 属性文件中设置 `mis.password`，用 `-q /path/to/local.properties` 加载。
 
 ### 患者登录（微信小程序）
 

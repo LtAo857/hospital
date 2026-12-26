@@ -87,6 +87,8 @@ brew install wrk
 
 ### 1. 先打 MIS 登录（获取基线）
 
+运行前在本机设置环境变量 `MIS_LOGIN_JSON`，内容为包含 `username` 和 `password` 的 JSON 对象。仅使用专用测试账号。
+
 ```bash
 # 单接口只读基线——先打 MIS 登录
 wrk -t4 -c100 -d60s \
