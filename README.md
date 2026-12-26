@@ -4,6 +4,37 @@
 
 qq交流群：1081725203
 
+## 页面预览
+
+### AI 挂号助手
+
+患者说“我想挂口腔科的号”，助手追问就诊日期。患者补充“明天上午”后，助手列出可选时段，选定号源后等待患者确认。
+
+| ① 补充就诊日期 | ② 选择可预约时段 | ③ 核对挂号信息 |
+|:---:|:---:|:---:|
+| ![助手询问就诊日期，提供今天和明天两个选项](docs/images/preview/01-chat.png) | ![号源查询完成，展示口腔科两个可预约时段](docs/images/preview/02-slots.png) | ![挂号条件校验完成，等待患者确认提交](docs/images/preview/03-confirm.png) |
+
+以上三张图使用 `ae799e3` 版本的 Vue 组件和模拟接口数据在浏览器中渲染，展示流程截至提交前的确认环节。
+
+### 患者端与医院管理后台
+
+<table>
+  <tr>
+    <th width="40%">患者端 · 首页</th>
+    <th width="60%">管理后台 · 登录与首页</th>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="docs/images/preview/patient-home.png" alt="患者端首页的预约挂号入口、科室分类和名医专家列表" width="100%">
+    </td>
+    <td align="center">
+      <img src="docs/images/preview/04-login.png" alt="智慧医疗挂号系统管理后台登录页" width="100%">
+      <br>
+      <img src="docs/images/preview/admin-home.png" alt="智慧医疗系统后台首页与左侧管理菜单" width="100%">
+    </td>
+  </tr>
+</table>
+
 ## 项目结构
 
 ```
